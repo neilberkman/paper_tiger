@@ -185,8 +185,11 @@ defmodule PaperTiger.Test do
 
     ExUnit.Callbacks.on_exit(fn ->
       cleanup_namespace(namespace)
-      # Clear the shared namespace on test exit
-      Application.delete_env(:paper_tiger, @shared_namespace_key)
+      # Clear the shared namespace on test exit, unless a concurrent test
+      # has since published its own.
+      if Application.get_env(:paper_tiger, @shared_namespace_key) == namespace do
+        Application.delete_env(:paper_tiger, @shared_namespace_key)
+      end
     end)
 
     :ok
@@ -194,13 +197,37 @@ defmodule PaperTiger.Test do
 
   @doc """
   Returns the current namespace, or `:global` if not in a sandboxed test.
+
+  A process without its own namespace inherits the namespace of the nearest
+  process in its `$callers` chain (set by `Task`, Phoenix LiveView tests
+  and other OTP-aware spawners), so concurrent `async: true` tests do not
+  share the Application env fallback.
   """
   @spec current_namespace() :: pid() | :global
   def current_namespace do
     case Process.get(@namespace_key) do
-      nil -> Application.get_env(:paper_tiger, @shared_namespace_key, :global)
+      nil -> caller_namespace() || Application.get_env(:paper_tiger, @shared_namespace_key, :global)
       namespace -> namespace
     end
+  end
+
+  defp caller_namespace do
+    :"$callers"
+    |> Process.get([])
+    |> Enum.find_value(fn
+      caller when is_pid(caller) and node(caller) == node() ->
+        case Process.info(caller, :dictionary) do
+          {:dictionary, dictionary} -> List.keyfind(dictionary, @namespace_key, 0)
+          nil -> nil
+        end
+        |> case do
+          {@namespace_key, namespace} -> namespace
+          _ -> nil
+        end
+
+      _caller ->
+        nil
+    end)
   end
 
   @doc """
