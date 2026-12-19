@@ -60,9 +60,7 @@ defmodule PaperTiger.StripityStripeHackney do
   """
 
   @compile {:no_warn_undefined, :hackney}
-  @namespace_key :paper_tiger_namespace
   @namespace_header "x-paper-tiger-namespace"
-  @shared_namespace_key :paper_tiger_shared_namespace
 
   @doc """
   Wraps `:hackney.request/5` and injects the PaperTiger namespace header.
@@ -79,12 +77,8 @@ defmodule PaperTiger.StripityStripeHackney do
 
   defp inject_namespace_header(headers) do
     case get_namespace() do
-      nil ->
-        # No namespace - running outside sandbox or in global mode
-        headers
-
       :global ->
-        # Explicitly global - no namespace header needed
+        # Outside a sandbox - no namespace header needed
         headers
 
       pid when is_pid(pid) ->
@@ -97,15 +91,6 @@ defmodule PaperTiger.StripityStripeHackney do
     end
   end
 
-  # Check process dictionary first (test process), then Application env (child processes)
-  defp get_namespace do
-    case Process.get(@namespace_key) do
-      nil ->
-        # Not in test process - check shared namespace for child processes
-        Application.get_env(:paper_tiger, @shared_namespace_key)
-
-      namespace ->
-        namespace
-    end
-  end
+  # Same lookup as the rest of PaperTiger: own namespace, then $callers, then the shared fallback
+  defp get_namespace, do: PaperTiger.Test.current_namespace()
 end

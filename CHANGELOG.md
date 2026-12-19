@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `PaperTiger.Test.current_namespace/0` now resolves the namespace of the
+  nearest process in `$callers` before falling back to the shared Application
+  env. Child processes of concurrent `async: true` tests (Tasks, LiveView
+  test processes) no longer read another test's namespace from the shared
+  fallback, and `checkout_paper_tiger/1` only clears the shared fallback on
+  exit when it still holds its own namespace.
+
 ## [1.6.0] - 2026-11-19
 
 ### Added
