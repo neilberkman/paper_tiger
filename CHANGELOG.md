@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.6.1] - 2026-12-19
 
 ### Fixed
 
@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   test processes) no longer read another test's namespace from the shared
   fallback, and `checkout_paper_tiger/1` only clears the shared fallback on
   exit when it still holds its own namespace.
+- `PaperTiger.StripityStripeHackney` uses the same lookup, so
+  `stripity_stripe` calls made from those child processes carry their own
+  test's namespace header.
 
 ## [1.6.0] - 2026-11-19
 
