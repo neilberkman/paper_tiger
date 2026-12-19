@@ -203,7 +203,7 @@ defmodule PaperTiger.Test do
   and other OTP-aware spawners), so concurrent `async: true` tests do not
   share the Application env fallback.
   """
-  @spec current_namespace() :: pid() | :global
+  @spec current_namespace() :: pid() | atom()
   def current_namespace do
     case Process.get(@namespace_key) do
       nil -> caller_namespace() || Application.get_env(:paper_tiger, @shared_namespace_key, :global)

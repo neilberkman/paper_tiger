@@ -77,12 +77,8 @@ defmodule PaperTiger.StripityStripeHackney do
 
   defp inject_namespace_header(headers) do
     case get_namespace() do
-      nil ->
-        # No namespace - running outside sandbox or in global mode
-        headers
-
       :global ->
-        # Explicitly global - no namespace header needed
+        # Outside a sandbox - no namespace header needed
         headers
 
       pid when is_pid(pid) ->
