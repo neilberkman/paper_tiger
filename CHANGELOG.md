@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.6.1] - 2026-12-19
 
+### Changed
+
+- Refreshed the lockfile, which the Docker image is built from, to releases
+  with no known Hex security advisories, including `mint 1.12.1` and
+  `hpax 1.1.1`.
+- Updated the Docker image and `.tool-versions` to Erlang/OTP 29.2, and the CI
+  matrix to OTP 27.3.4.21, 28.5.0.10, and 29.2.
+
 ### Fixed
 
 - `PaperTiger.Test.current_namespace/0` now resolves the namespace of the
