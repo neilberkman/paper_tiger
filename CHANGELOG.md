@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Refreshed the lockfile, which the Docker image is built from, to
+  `plug 1.21.0`. It fixes EEF-CVE-2026-155471, where files in `Plug.Upload`'s
+  temporary directory were readable by every local user.
+- Updated the Docker image and `.tool-versions` to Erlang/OTP 29.2.1, and the
+  CI matrix to OTP 28.5.0.11 and 29.2.1.
+
 ## [1.6.1] - 2026-12-19
 
 ### Changed
