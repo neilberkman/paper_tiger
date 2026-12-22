@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /v1/refunds` accepts `payment_intent` in place of `charge` and refunds
   the PaymentIntent's latest charge. It previously returned 400 "Missing
   required parameter: charge".
+- `POST /v1/subscriptions` and `POST /v1/subscriptions/:id` accept
+  `items[][price_data]` and create an archived Price for it. They previously
+  returned 500. On create, an item with neither `price` nor `price_data` now
+  returns 400 in place of 500. The inline-price subscription examples in the
+  README and the getting-started Livebook now pass `price_data[product]`; they
+  passed `product_data`, which Stripe does not accept on subscription items.
+- `POST /v1/prices` accepts `product_data` in place of `product` and creates
+  the product in the same request.
 
 ## [1.6.1] - 2026-12-19
 

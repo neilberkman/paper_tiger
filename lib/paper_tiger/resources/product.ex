@@ -63,6 +63,28 @@ defmodule PaperTiger.Resources.Product do
     end
   end
 
+  @product_data_fields ~w(active description id images metadata name statement_descriptor tax_code unit_label)a
+
+  @doc """
+  Creates the product a `product_data` block describes, as `POST /v1/prices`
+  accepts in place of `product`. Emits the same event as `create/1`.
+  """
+  @spec create_from_data(map()) :: {:ok, map()} | {:error, :invalid_params, atom()}
+  def create_from_data(product_data) when is_map(product_data) do
+    params =
+      for field <- @product_data_fields,
+          value = param(product_data, field),
+          !is_nil(value),
+          into: %{},
+          do: {field, value}
+
+    with {:ok, params} <- validate_params(params, [:name]),
+         {:ok, product} <- params |> build_product() |> Products.insert() do
+      :telemetry.execute([:paper_tiger, :product, :created], %{}, %{object: product})
+      {:ok, product}
+    end
+  end
+
   @doc """
   Retrieves a product by ID.
   """

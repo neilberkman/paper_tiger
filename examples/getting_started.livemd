@@ -124,6 +124,14 @@ Kino.Markdown.new("#{header}\n#{rows}")
 Now let's create a subscription with inline pricing:
 
 ```elixir
+# An inline price on a subscription references an existing product
+product =
+  Req.post!(
+    "http://localhost:4001/v1/products",
+    form: [name: "Premium Plan"],
+    auth: {:bearer, "sk_test_paper_tiger"}
+  ).body
+
 # Create subscription with inline price
 response =
   Req.post!(
@@ -131,7 +139,7 @@ response =
     form: [
       customer: customer_id,
       "items[0][price_data][currency]": "usd",
-      "items[0][price_data][product_data][name]": "Premium Plan",
+      "items[0][price_data][product]": product["id"],
       "items[0][price_data][recurring][interval]": "month",
       "items[0][price_data][unit_amount]": "2000"
     ],
