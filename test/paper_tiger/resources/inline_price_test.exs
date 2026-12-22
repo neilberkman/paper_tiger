@@ -126,6 +126,62 @@ defmodule PaperTiger.Resources.InlinePriceTest do
       assert json_response(request(:get, "/v1/prices"))["data"] == []
     end
 
+    test "requires an interval inside price_data[recurring]", %{customer: customer, product: product} do
+      price_data = Map.put(price_data(product, "700"), "recurring", %{"interval_count" => "3"})
+
+      conn =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "items" => [%{"price_data" => price_data}]
+        })
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["param"] == "items[0][price_data][recurring][interval]"
+      assert json_response(request(:get, "/v1/prices"))["data"] == []
+    end
+
+    test "returns 404 for a price_data product that does not exist", %{customer: customer, product: product} do
+      price_data = Map.put(price_data(product, "700"), "product", "prod_missing")
+
+      conn =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "items" => [%{"price_data" => price_data}]
+        })
+
+      assert conn.status == 404
+      assert json_response(conn)["error"]["param"] == "items[0][price_data][product]"
+      assert json_response(conn)["error"]["message"] == "No such product: 'prod_missing'"
+      assert json_response(request(:get, "/v1/prices"))["data"] == []
+    end
+
+    test "rejects an interval Stripe does not offer", %{customer: customer, product: product} do
+      price_data = Map.put(price_data(product, "700"), "recurring", %{"interval" => "fortnight"})
+
+      conn =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "items" => [%{"price_data" => price_data}]
+        })
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["param"] == "items[0][price_data][recurring][interval]"
+      assert json_response(request(:get, "/v1/prices"))["data"] == []
+    end
+
+    test "rejects a unit_amount that is not an integer", %{customer: customer, product: product} do
+      conn =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "items" => [%{"price_data" => price_data(product, "garbage")}]
+        })
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["param"] == "items[0][price_data][unit_amount]"
+      assert json_response(conn)["error"]["message"] == "Invalid integer: garbage"
+      assert json_response(request(:get, "/v1/prices"))["data"] == []
+    end
+
     test "requires price or price_data on each item", %{customer: customer} do
       conn =
         request(:post, "/v1/subscriptions", %{
@@ -191,6 +247,41 @@ defmodule PaperTiger.Resources.InlinePriceTest do
       assert conn.status == 404
       assert Enum.map(json_response(request(:get, "/v1/prices"))["data"], & &1["id"]) == [price["id"]]
       assert created_price_ids() == [price["id"]]
+    end
+  end
+
+  describe "POST /v1/subscriptions/:id with items[][price_data] and another malformed param" do
+    setup :create_customer_and_product
+
+    test "leaves no inline price behind", %{customer: customer, product: product} do
+      price =
+        request(:post, "/v1/prices", %{
+          "currency" => "usd",
+          "product" => product["id"],
+          "recurring" => %{"interval" => "month"},
+          "unit_amount" => "1000"
+        })
+        |> json_response()
+
+      subscription =
+        request(:post, "/v1/subscriptions", %{"customer" => customer["id"], "items" => [%{"price" => price["id"]}]})
+        |> json_response()
+
+      # A trial_end that is not a timestamp makes the update fail outside the
+      # item handling. However it fails, the inline price must not survive it.
+      outcome =
+        try do
+          request(:post, "/v1/subscriptions/#{subscription["id"]}", %{
+            "items" => [%{"price_data" => price_data(product, "300")}],
+            "trial_end" => "not-a-timestamp"
+          }).status
+        rescue
+          _error -> :raised
+        end
+
+      refute outcome == 200
+      assert Enum.map(json_response(request(:get, "/v1/prices"))["data"], & &1["id"]) == [price["id"]]
+      assert json_response(request(:get, "/v1/plans"))["data"] |> Enum.map(& &1["id"]) == [price["id"]]
     end
   end
 

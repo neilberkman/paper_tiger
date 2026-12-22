@@ -165,6 +165,26 @@ defmodule PaperTiger.Resources.RefundListTest do
       assert json_response(conn)["error"]["code"] == "resource_missing"
     end
 
+    test "refuses a payment intent whose charge has not been captured" do
+      pi =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 5_000,
+          "capture_method" => "manual",
+          "confirm" => true,
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
+        |> json_response()
+
+      assert pi["status"] == "requires_capture"
+
+      conn = request(:post, "/v1/refunds", %{"payment_intent" => pi["id"]})
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["message"] =~ "does not have a successful charge to refund"
+      assert json_response(request(:get, "/v1/refunds", %{}))["data"] == []
+    end
+
     test "refuses a payment intent that has no charge yet" do
       pi =
         request(:post, "/v1/payment_intents", %{"amount" => 900, "currency" => "usd"})

@@ -153,6 +153,7 @@ defmodule PaperTiger.Resources.SetupIntent do
           declined
 
         error ->
+          release_confirmation_token(params, setup_intent)
           :ok = SetupIntents.delete(setup_intent.id)
           error
       end
@@ -160,6 +161,14 @@ defmodule PaperTiger.Resources.SetupIntent do
       {:ok, setup_intent}
     end
   end
+
+  # A token is consumed before the checks that can still refuse the
+  # confirmation, so it is handed back when they do.
+  defp release_confirmation_token(%{confirmation_token: token_id}, setup_intent) when is_binary(token_id) do
+    ConfirmationToken.release(token_id, :setup_intent, setup_intent.id)
+  end
+
+  defp release_confirmation_token(_params, _setup_intent), do: :ok
 
   defp confirmation_error_response(conn, {:error, :return_url_required}) do
     error_response(
@@ -419,21 +428,22 @@ defmodule PaperTiger.Resources.SetupIntent do
     end
   end
 
+  # `param/3` because a JSON body leaves this nested map string-keyed.
   defp create_payment_method_from_data(payment_method_data) do
-    type = Map.get(payment_method_data, :type)
+    type = param(payment_method_data, :type)
 
     if is_binary(type) do
       payment_method = %{
-        billing_details: Map.get(payment_method_data, :billing_details),
-        card: Map.get(payment_method_data, :card),
+        billing_details: param(payment_method_data, :billing_details),
+        card: param(payment_method_data, :card),
         created: PaperTiger.now(),
         customer: nil,
         id: generate_id("pm"),
         livemode: false,
-        metadata: Map.get(payment_method_data, :metadata, %{}),
+        metadata: param(payment_method_data, :metadata, %{}),
         object: "payment_method",
         type: type,
-        us_bank_account: Map.get(payment_method_data, :us_bank_account)
+        us_bank_account: param(payment_method_data, :us_bank_account)
       }
 
       PaymentMethods.insert(payment_method)

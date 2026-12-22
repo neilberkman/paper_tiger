@@ -66,6 +66,21 @@ defmodule PaperTiger.Resources.ConfirmationToken do
     end
   end
 
+  @doc """
+  Makes a token that `consume/3` marked used for `intent_id` usable again, for
+  a confirmation refused after the token was consumed.
+  """
+  @spec release(String.t(), :payment_intent | :setup_intent, String.t()) :: :ok
+  def release(token_id, intent_field, intent_id) when intent_field in [:payment_intent, :setup_intent] do
+    with {:ok, token} <- ConfirmationTokens.get(token_id),
+         ^intent_id <- Map.get(token, intent_field) do
+      {:ok, _token} = token |> Map.put(intent_field, nil) |> ConfirmationTokens.update()
+      :ok
+    else
+      _not_consumed_for_this_intent -> :ok
+    end
+  end
+
   defp fetch_token(token_id) do
     case ConfirmationTokens.get(token_id) do
       {:ok, token} -> {:ok, token}

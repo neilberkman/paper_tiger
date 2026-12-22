@@ -85,9 +85,11 @@ defmodule PaperTiger.Resources.Subscription do
          items = Map.get(conn.params, :items),
          :ok <- validate_inline_prices(items),
          :ok <- validate_prices_exist(items),
+         # Built before the inline prices are inserted: a custom id without the
+         # "sub_" prefix raises here, and must not leave a price behind.
+         subscription = build_subscription(conn.params),
          {items, inline_prices} = insert_inline_prices(items),
          params = Map.put(conn.params, :items, items),
-         subscription = build_subscription(params),
          {:ok, subscription} <- Subscriptions.insert(subscription),
          :ok <- create_subscription_items(subscription.id, items) do
       emit_inline_prices_created(inline_prices)
@@ -158,16 +160,22 @@ defmodule PaperTiger.Resources.Subscription do
     with {:ok, existing} <- Subscriptions.get(id),
          existing_items = SubscriptionItems.find_by(:subscription, id),
          :ok <- validate_inline_prices(Map.get(conn.params, :items)),
+         # Everything that reads the other params runs before the inline prices
+         # are inserted, so a malformed value cannot raise with a price in the
+         # store. The item steps after it discard the prices when they refuse.
+         coerced_params = coerce_update_params(conn.params),
+         updated = merge_updates(existing, coerced_params),
+         updated = maybe_update_discount(updated, conn.params),
+         updated = maybe_activate_subscription_after_trial(updated),
          {items, inline_prices} = insert_inline_prices(Map.get(conn.params, :items)),
          {:ok, item_operations} <-
            id
            |> prepare_subscription_item_updates(existing_items, items)
            |> discard_inline_prices_on_error(inline_prices),
-         coerced_params = coerce_update_params(conn.params),
-         updated = merge_updates(existing, coerced_params),
-         updated = maybe_update_discount(updated, conn.params),
-         updated = maybe_activate_subscription_after_trial(updated),
-         :ok <- apply_subscription_item_operations(id, item_operations),
+         :ok <-
+           id
+           |> apply_subscription_item_operations(item_operations)
+           |> discard_inline_prices_on_error(inline_prices),
          {:ok, updated} <- Subscriptions.update(updated) do
       emit_inline_prices_created(inline_prices)
       items_after_update = SubscriptionItems.find_by(:subscription, id)
@@ -928,7 +936,8 @@ defmodule PaperTiger.Resources.Subscription do
       lines: %{data: lines, has_more: false, object: "list", url: "/v1/invoices/#{invoice_id}/lines"},
       livemode: false,
       metadata: %{},
-      number: generate_id("inv"),
+      # A draft has no number until it is finalized.
+      number: if(status != "draft", do: generate_id("inv")),
       object: "invoice",
       paid: auto_paid,
       period_end: now + 30 * 86_400,

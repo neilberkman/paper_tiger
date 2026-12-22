@@ -35,6 +35,7 @@ defmodule PaperTiger.Resources.Price do
   alias PaperTiger.Resources.Product
   alias PaperTiger.Store.Plans
   alias PaperTiger.Store.Prices
+  alias PaperTiger.Store.Products
 
   @doc """
   Creates a new price.
@@ -96,16 +97,36 @@ defmodule PaperTiger.Resources.Price do
         param(price_data, field) in [nil, ""]
       end)
 
-    cond do
-      missing ->
-        {:error, PaperTiger.Error.invalid_request("Missing required parameter", "#{param}[#{missing}]")}
-
-      is_nil(inline_unit_amount(price_data)) ->
-        {:error, PaperTiger.Error.invalid_request("Missing required parameter", "#{param}[unit_amount]")}
-
-      true ->
+    if missing do
+      {:error, PaperTiger.Error.invalid_request("Missing required parameter", "#{param}[#{missing}]")}
+    else
+      with :ok <- validate_inline_product(param(price_data, :product), param),
+           :ok <- validate_inline_interval(param(param(price_data, :recurring), :interval), param),
+           {:ok, _unit_amount} <- inline_unit_amount(price_data, param) do
         :ok
+      end
     end
+  end
+
+  defp validate_inline_product(product_id, param) do
+    case Products.get(to_string(product_id)) do
+      {:ok, _product} ->
+        :ok
+
+      {:error, :not_found} ->
+        {:error, %{PaperTiger.Error.not_found("product", product_id) | param: "#{param}[product]"}}
+    end
+  end
+
+  defp validate_inline_interval(interval, _param) when interval in ~w(day week month year), do: :ok
+
+  defp validate_inline_interval(interval, param) when interval in [nil, ""] do
+    {:error, PaperTiger.Error.invalid_request("Missing required parameter", "#{param}[recurring][interval]")}
+  end
+
+  defp validate_inline_interval(_interval, param) do
+    error = PaperTiger.Error.invalid_request("Invalid interval: must be one of day, month, week, or year")
+    {:error, %{error | param: "#{param}[recurring][interval]"}}
   end
 
   @doc """
@@ -118,9 +139,11 @@ defmodule PaperTiger.Resources.Price do
     params =
       for field <- @inline_price_fields, value = param(price_data, field), !is_nil(value), into: %{}, do: {field, value}
 
+    {:ok, unit_amount} = inline_unit_amount(price_data, "price_data")
+
     {:ok, price} =
       params
-      |> Map.merge(%{active: false, unit_amount: inline_unit_amount(price_data)})
+      |> Map.merge(%{active: false, unit_amount: unit_amount})
       |> build_price()
       |> Prices.insert()
 
@@ -137,15 +160,49 @@ defmodule PaperTiger.Resources.Price do
     :ok = Plans.delete(id)
   end
 
-  # `unit_amount_decimal` is accepted in place of `unit_amount`; amounts are
-  # tracked in whole minor units, so a fractional value is rounded.
-  defp inline_unit_amount(price_data) do
-    case {param(price_data, :unit_amount), param(price_data, :unit_amount_decimal)} do
-      {nil, nil} -> nil
-      {nil, decimal} -> decimal_to_integer(decimal)
-      {unit_amount, _decimal} -> to_integer(unit_amount)
+  @doc """
+  The whole minor units a price charges per unit: its `unit_amount`, or its
+  `unit_amount_decimal` rounded when that is the only one set.
+  """
+  @spec unit_amount(map()) :: integer() | nil
+  def unit_amount(price) do
+    case Map.get(price, :unit_amount) do
+      nil -> decimal_to_integer(Map.get(price, :unit_amount_decimal))
+      unit_amount -> unit_amount
     end
   end
+
+  # `unit_amount_decimal` is accepted in place of `unit_amount`; amounts are
+  # tracked in whole minor units, so a fractional value is rounded.
+  defp inline_unit_amount(price_data, param) do
+    case {param(price_data, :unit_amount), param(price_data, :unit_amount_decimal)} do
+      {nil, nil} ->
+        {:error, PaperTiger.Error.invalid_request("Missing required parameter", "#{param}[unit_amount]")}
+
+      {nil, decimal} ->
+        parsed_amount(decimal_to_integer(decimal), decimal, "#{param}[unit_amount_decimal]", "decimal")
+
+      {unit_amount, _decimal} ->
+        parsed_amount(strict_integer(unit_amount), unit_amount, "#{param}[unit_amount]", "integer")
+    end
+  end
+
+  defp parsed_amount(nil, given, param, kind) do
+    {:error, %{PaperTiger.Error.invalid_request("Invalid #{kind}: #{given}") | param: param}}
+  end
+
+  defp parsed_amount(amount, _given, _param, _kind), do: {:ok, amount}
+
+  defp strict_integer(value) when is_integer(value), do: value
+
+  defp strict_integer(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {integer, ""} -> integer
+      _not_an_integer -> nil
+    end
+  end
+
+  defp strict_integer(_value), do: nil
 
   defp decimal_to_integer(value) when is_binary(value) do
     case Float.parse(value) do

@@ -50,6 +50,26 @@ defmodule PaperTiger.Resources.InvoiceItemTest do
       assert item["currency"] == "eur"
     end
 
+    test "reads the amount of a price that only sets unit_amount_decimal", %{customer: customer, price: price} do
+      decimal_price =
+        request(:post, "/v1/prices", %{
+          "currency" => "eur",
+          "product" => price["product"],
+          "unit_amount_decimal" => "750"
+        })
+        |> json_response()
+
+      conn =
+        request(:post, "/v1/invoiceitems", %{
+          "customer" => customer["id"],
+          "pricing" => %{"price" => decimal_price["id"]},
+          "quantity" => "2"
+        })
+
+      assert conn.status == 200
+      assert json_response(conn)["amount"] == 1500
+    end
+
     test "returns 404 for an unknown price", %{customer: customer} do
       conn =
         request(:post, "/v1/invoiceitems", %{"customer" => customer["id"], "pricing" => %{"price" => "price_missing"}})

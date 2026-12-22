@@ -205,8 +205,10 @@ defmodule PaperTiger.Resources.Refund do
   end
 
   defp fetch_latest_charge(%{id: payment_intent_id} = payment_intent) do
+    # An authorization that has not been captured is canceled, not refunded.
     with charge_id when is_binary(charge_id) <- Map.get(payment_intent, :latest_charge),
-         {:ok, charge} <- Charges.get(charge_id) do
+         {:ok, charge} <- Charges.get(charge_id),
+         true <- Map.get(charge, :captured, true) do
       {:ok, charge}
     else
       _no_charge -> {:error, :payment_intent_without_charge, payment_intent_id}

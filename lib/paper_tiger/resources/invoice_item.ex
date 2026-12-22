@@ -29,6 +29,7 @@ defmodule PaperTiger.Resources.InvoiceItem do
 
   import PaperTiger.Resource
 
+  alias PaperTiger.Resources.Price
   alias PaperTiger.Store.InvoiceItems
   alias PaperTiger.Store.Prices
 
@@ -133,7 +134,7 @@ defmodule PaperTiger.Resources.InvoiceItem do
 
   defp build_invoice_item(params, %{} = price) do
     quantity = get_integer(params, :quantity, 1)
-    unit_amount = price.unit_amount || 0
+    unit_amount = Price.unit_amount(price) || 0
 
     params
     |> Map.merge(%{amount: unit_amount * quantity, currency: price.currency})
