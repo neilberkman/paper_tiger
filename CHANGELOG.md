@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /v1/coupons` no longer requires `id` (an 8-character id is generated)
   or `duration` (it defaults to `once`).
 - `POST /v1/topups` no longer requires `description`.
+- `POST /v1/credit_notes` no longer returns 500 for an invoice created by a
+  subscription or by the billing engine. Those invoices now carry a `number`
+  once they leave draft.
 
 ## [1.6.1] - 2026-12-19
 

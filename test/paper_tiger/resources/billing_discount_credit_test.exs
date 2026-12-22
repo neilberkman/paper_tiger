@@ -199,6 +199,29 @@ defmodule PaperTiger.Resources.BillingDiscountCreditTest do
       assert json_response(void_conn)["status"] == "void"
     end
 
+    test "credits a subscription's first invoice, which carries an invoice number" do
+      customer = create_customer()
+      price = create_price(1000)
+
+      subscription_conn =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "items" => [%{"price" => price["id"]}],
+          "payment_behavior" => "default_incomplete"
+        })
+
+      assert subscription_conn.status == 200
+      invoice_id = json_response(subscription_conn)["latest_invoice"]
+
+      invoice = json_response(request(:get, "/v1/invoices/#{invoice_id}"))
+      assert String.starts_with?(invoice["number"], "inv_")
+
+      conn = request(:post, "/v1/credit_notes", %{"amount" => 300, "invoice" => invoice_id})
+
+      assert conn.status == 200
+      assert json_response(conn)["number"] == "#{invoice["number"]}-CN-1"
+    end
+
     test "credits customer balance for post-payment credit notes" do
       customer = create_customer()
       invoice = customer["id"] |> create_invoice(1000) |> finalize_invoice() |> pay_invoice()

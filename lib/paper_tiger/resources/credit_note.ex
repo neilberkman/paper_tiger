@@ -229,7 +229,7 @@ defmodule PaperTiger.Resources.CreditNote do
       memo: Map.get(params, :memo),
       metadata: Map.get(params, :metadata, %{}),
       number:
-        "#{invoice.number || invoice.id}-CN-#{CreditNotes.find_by_invoice(invoice.id) |> length() |> Kernel.+(1)}",
+        "#{Map.get(invoice, :number) || invoice.id}-CN-#{CreditNotes.find_by_invoice(invoice.id) |> length() |> Kernel.+(1)}",
       object: "credit_note",
       out_of_band_amount: get_optional_integer(params, :out_of_band_amount),
       pdf: "https://pay.stripe.com/credit_notes/#{id}/pdf",
