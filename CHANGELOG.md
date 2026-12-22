@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.6.2] - 2026-12-22
 
 ### Changed
 
@@ -31,9 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returned 500. The block is refused when its product does not exist, its
   `recurring[interval]` is not one Stripe offers, or its amount is not a
   number, and a refused request leaves no Price behind. On create, an item
-  with neither `price` nor `price_data` now returns 400 in place of 500. The inline-price subscription examples in the
-  README and the getting-started Livebook now pass `price_data[product]`; they
-  passed `product_data`, which Stripe does not accept on subscription items.
+  with neither `price` nor `price_data` now returns 400 in place of 500. The
+  inline-price subscription examples in the README and the getting-started
+  Livebook now pass `price_data[product]`; they passed `product_data`, which
+  Stripe does not accept on subscription items.
 - `POST /v1/prices` accepts `product_data` in place of `product` and creates
   the product in the same request.
 - `POST /v1/invoiceitems` accepts `pricing[price]`, or the older top-level
