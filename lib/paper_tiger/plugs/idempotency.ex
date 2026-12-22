@@ -71,7 +71,10 @@ defmodule PaperTiger.Plugs.Idempotency do
     case PaperTiger.Idempotency.check(key, fingerprint) do
       :new_request ->
         Logger.debug("Idempotency: new request with key=#{key}")
-        assign(conn, :idempotency_key, key)
+
+        conn
+        |> assign(:idempotency_key, key)
+        |> register_before_send(&release_on_error(&1, key))
 
       {:cached, response} ->
         Logger.debug("Idempotency: returning cached response for key=#{key}")
@@ -86,6 +89,18 @@ defmodule PaperTiger.Plugs.Idempotency do
         send_in_progress_response(conn, key)
     end
   end
+
+  # A handler stores its response only when it succeeds. Without this, a
+  # request that ended in an error kept its key reserved until the key expired,
+  # and every retry got the 409 meant for a concurrent duplicate. Stripe saves
+  # no result for a request that fails validation and replays the saved error
+  # for one that failed later; running the retry again reproduces both.
+  defp release_on_error(%{status: status} = conn, key) when is_integer(status) and status >= 400 do
+    PaperTiger.Idempotency.release(key)
+    conn
+  end
+
+  defp release_on_error(conn, _key), do: conn
 
   defp send_conflict_response(conn, key) do
     error = PaperTiger.Error.to_json(PaperTiger.Error.idempotency_key_in_use(key))

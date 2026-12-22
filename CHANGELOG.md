@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /v1/credit_notes` no longer returns 500 for an invoice created by a
   subscription or by the billing engine. Those invoices now carry a `number`
   once they leave draft.
+- A request that ended in an error no longer leaves its `Idempotency-Key`
+  reserved. A retry under the same key previously returned 409 "currently
+  being processed" until the key expired 24 hours later; it now runs again.
 
 ## [1.6.1] - 2026-12-19
 
