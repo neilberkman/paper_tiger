@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated the Docker image and `.tool-versions` to Erlang/OTP 29.2.1, and the
   CI matrix to OTP 28.5.0.11 and 29.2.1.
 
+### Fixed
+
+- `POST /v1/payment_intents` and `POST /v1/setup_intents` now honor
+  `confirm=true` and confirm in the same request, as the `/confirm` endpoints
+  do. They previously ignored it and returned `requires_confirmation`. A
+  refused confirmation creates no intent; a declined card on a SetupIntent
+  leaves it in `requires_payment_method`, as the confirm endpoint does.
+
 ## [1.6.1] - 2026-12-19
 
 ### Changed

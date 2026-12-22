@@ -61,6 +61,8 @@ defmodule PaperTiger.Resources.PaymentIntent do
 
   - customer - Customer ID this payment is for
   - payment_method - Payment method ID to use
+  - confirm - When true, confirms in the same request, as
+    `POST /v1/payment_intents/:id/confirm` would
   - metadata - Key-value metadata
   - description - Payment description
   - statement_descriptor - Descriptor for bank statements
@@ -68,11 +70,9 @@ defmodule PaperTiger.Resources.PaymentIntent do
   @spec create(Plug.Conn.t()) :: Plug.Conn.t()
   def create(conn) do
     with {:ok, _params} <- validate_params(conn.params, [:amount, :currency]),
-         payment_intent = build_payment_intent(conn.params),
-         {:ok, payment_intent} <- PaymentIntents.insert(payment_intent) do
+         {:ok, payment_intent} <- conn.params |> build_payment_intent() |> PaymentIntents.insert(),
+         {:ok, payment_intent} <- confirm_on_create(payment_intent, conn.params) do
       maybe_store_idempotency(conn, payment_intent)
-
-      :telemetry.execute([:paper_tiger, :payment_intent, :created], %{}, %{object: payment_intent})
 
       payment_intent
       |> maybe_expand(conn.params)
@@ -80,6 +80,9 @@ defmodule PaperTiger.Resources.PaymentIntent do
     else
       {:error, :invalid_params, field} ->
         missing_param_response(conn, field)
+
+      error ->
+        confirmation_error_response(conn, error)
     end
   end
 
@@ -144,69 +147,106 @@ defmodule PaperTiger.Resources.PaymentIntent do
          :ok <- validate_confirmable(pi),
          :ok <- PaperTiger.ReturnUrlHelper.validate(pi, conn.params),
          {:ok, updated, payment_method, mandate_params} <- prepare_confirmation(pi, conn.params) do
-      # Transition to succeeded, create charge + balance transaction, then re-fetch to get latest_charge.
-
-      manual_capture? = updated.capture_method == "manual"
-
-      updated =
-        updated
-        |> Map.put(:status, if(manual_capture?, do: "requires_capture", else: "succeeded"))
-        |> Map.put(:amount_capturable, if(manual_capture?, do: updated.amount, else: 0))
-        |> Map.put(:amount_received, if(manual_capture?, do: 0, else: updated.amount))
-
-      {:ok, mandate_id} = MandateHelper.ensure_for_payment_intent(updated, payment_method, mandate_params)
-      updated = Map.put(updated, :mandate, mandate_id)
-
-      {:ok, updated} = PaymentIntents.update(updated)
-      {:ok, _charge} = PaperTiger.ChargeHelper.create_for_payment_intent(updated, captured: not manual_capture?)
-      {:ok, final} = PaymentIntents.get(id)
-
-      event =
-        if manual_capture? do
-          [:paper_tiger, :payment_intent, :requires_capture]
-        else
-          [:paper_tiger, :payment_intent, :succeeded]
-        end
-
-      :telemetry.execute(event, %{}, %{object: final})
-
-      final
+      updated
+      |> complete_confirmation(payment_method, mandate_params)
       |> maybe_expand(conn.params)
       |> then(&json_response(conn, 200, &1))
     else
       {:error, :not_found} ->
         error_response(conn, PaperTiger.Error.not_found("payment_intent", id))
 
-      {:error, :return_url_required} ->
-        error_response(
-          conn,
-          PaperTiger.Error.invalid_request(
-            PaperTiger.ReturnUrlHelper.error_message("PaymentIntent"),
-            "return_url"
-          )
-        )
-
-      {:error, :not_confirmable, status} ->
-        error_response(
-          conn,
-          PaperTiger.Error.invalid_request(
-            "This PaymentIntent's status (#{status}) does not allow confirmation.",
-            "status"
-          )
-        )
-
-      {:error, :confirmation_token_not_found, confirmation_token_id} ->
-        error_response(conn, PaperTiger.Error.not_found("confirmation_token", confirmation_token_id))
-
-      {:error, :confirmation_token_used} ->
-        error_response(
-          conn,
-          PaperTiger.Error.invalid_request("This ConfirmationToken has already been used", "confirmation_token")
-        )
-
-      {:error, :payment_method_not_found, payment_method_id} ->
-        error_response(conn, PaperTiger.Error.not_found("payment_method", payment_method_id))
+      error ->
+        confirmation_error_response(conn, error)
     end
+  end
+
+  # `confirm=true` at creation confirms in the same request. The checks that can
+  # refuse a confirmation run before the `created` event, and a refusal removes
+  # the PaymentIntent, since Stripe creates nothing when the request fails.
+  defp confirm_on_create(payment_intent, params) do
+    if to_boolean(Map.get(params, :confirm)) do
+      with :ok <- PaperTiger.ReturnUrlHelper.validate(payment_intent, params),
+           {:ok, updated, payment_method, mandate_params} <- prepare_confirmation(payment_intent, params) do
+        emit_created(payment_intent)
+        {:ok, complete_confirmation(updated, payment_method, mandate_params)}
+      else
+        error ->
+          :ok = PaymentIntents.delete(payment_intent.id)
+          error
+      end
+    else
+      emit_created(payment_intent)
+      {:ok, payment_intent}
+    end
+  end
+
+  defp emit_created(payment_intent) do
+    :telemetry.execute([:paper_tiger, :payment_intent, :created], %{}, %{object: payment_intent})
+  end
+
+  # Transitions to succeeded (or requires_capture), creates the charge and its
+  # balance transaction, then re-fetches so the result carries latest_charge.
+  defp complete_confirmation(updated, payment_method, mandate_params) do
+    manual_capture? = updated.capture_method == "manual"
+
+    updated =
+      updated
+      |> Map.put(:status, if(manual_capture?, do: "requires_capture", else: "succeeded"))
+      |> Map.put(:amount_capturable, if(manual_capture?, do: updated.amount, else: 0))
+      |> Map.put(:amount_received, if(manual_capture?, do: 0, else: updated.amount))
+
+    {:ok, mandate_id} = MandateHelper.ensure_for_payment_intent(updated, payment_method, mandate_params)
+    updated = Map.put(updated, :mandate, mandate_id)
+
+    {:ok, updated} = PaymentIntents.update(updated)
+    {:ok, _charge} = PaperTiger.ChargeHelper.create_for_payment_intent(updated, captured: not manual_capture?)
+    {:ok, final} = PaymentIntents.get(updated.id)
+
+    event =
+      if manual_capture? do
+        [:paper_tiger, :payment_intent, :requires_capture]
+      else
+        [:paper_tiger, :payment_intent, :succeeded]
+      end
+
+    :telemetry.execute(event, %{}, %{object: final})
+
+    final
+  end
+
+  defp confirmation_error_response(conn, {:error, :return_url_required}) do
+    error_response(
+      conn,
+      PaperTiger.Error.invalid_request(
+        PaperTiger.ReturnUrlHelper.error_message("PaymentIntent"),
+        "return_url"
+      )
+    )
+  end
+
+  defp confirmation_error_response(conn, {:error, :not_confirmable, status}) do
+    error_response(
+      conn,
+      PaperTiger.Error.invalid_request(
+        "This PaymentIntent's status (#{status}) does not allow confirmation.",
+        "status"
+      )
+    )
+  end
+
+  defp confirmation_error_response(conn, {:error, :confirmation_token_not_found, confirmation_token_id}) do
+    error_response(conn, PaperTiger.Error.not_found("confirmation_token", confirmation_token_id))
+  end
+
+  defp confirmation_error_response(conn, {:error, :confirmation_token_used}) do
+    error_response(
+      conn,
+      PaperTiger.Error.invalid_request("This ConfirmationToken has already been used", "confirmation_token")
+    )
+  end
+
+  defp confirmation_error_response(conn, {:error, :payment_method_not_found, payment_method_id}) do
+    error_response(conn, PaperTiger.Error.not_found("payment_method", payment_method_id))
   end
 
   @doc """
