@@ -40,7 +40,10 @@ defmodule PaperTiger.Resources.Refund do
 
   ## Required Parameters
 
+  One of:
+
   - charge - Charge ID to refund
+  - payment_intent - PaymentIntent ID whose latest charge is refunded
 
   ## Optional Parameters
 
@@ -50,8 +53,7 @@ defmodule PaperTiger.Resources.Refund do
   """
   @spec create(Plug.Conn.t()) :: Plug.Conn.t()
   def create(conn) do
-    with {:ok, _params} <- validate_params(conn.params, [:charge]),
-         {:ok, charge} <- fetch_refundable_charge(conn.params),
+    with {:ok, charge} <- fetch_refundable_charge(conn.params),
          {:ok, amount} <- resolve_refund_amount(conn.params, charge),
          refund = build_refund(conn.params, charge, amount),
          {:ok, refund} <- Refunds.insert(refund),
@@ -63,11 +65,27 @@ defmodule PaperTiger.Resources.Refund do
       |> maybe_expand(conn.params)
       |> then(&json_response(conn, 200, &1))
     else
-      {:error, :invalid_params, field} ->
-        missing_param_response(conn, field)
+      {:error, :missing_charge_reference} ->
+        error_response(
+          conn,
+          PaperTiger.Error.invalid_request(
+            "One of the following params should be provided for this request: payment_intent or charge."
+          )
+        )
 
       {:error, :charge_not_found, charge_id} ->
         error_response(conn, PaperTiger.Error.not_found("charge", charge_id))
+
+      {:error, :payment_intent_not_found, payment_intent_id} ->
+        error_response(conn, PaperTiger.Error.not_found("payment_intent", payment_intent_id))
+
+      {:error, :payment_intent_without_charge, payment_intent_id} ->
+        error_response(
+          conn,
+          PaperTiger.Error.invalid_request(
+            "This PaymentIntent (#{payment_intent_id}) does not have a successful charge to refund."
+          )
+        )
 
       {:error, :invalid_amount, message} ->
         error_response(conn, PaperTiger.Error.invalid_request(message, "amount"))
@@ -162,14 +180,41 @@ defmodule PaperTiger.Resources.Refund do
     }
   end
 
+  # Stripe accepts either `charge` or `payment_intent`; the latter refunds the
+  # PaymentIntent's latest charge.
   defp fetch_refundable_charge(params) do
-    charge_id = Map.get(params, :charge)
+    case {present(Map.get(params, :charge)), present(Map.get(params, :payment_intent))} do
+      {nil, nil} -> {:error, :missing_charge_reference}
+      {nil, payment_intent_id} -> fetch_payment_intent_charge(payment_intent_id)
+      {charge_id, _payment_intent_id} -> fetch_charge(charge_id)
+    end
+  end
 
+  defp fetch_charge(charge_id) do
     case Charges.get(charge_id) do
       {:ok, charge} -> {:ok, charge}
       {:error, :not_found} -> {:error, :charge_not_found, charge_id}
     end
   end
+
+  defp fetch_payment_intent_charge(payment_intent_id) do
+    case PaymentIntents.get(payment_intent_id) do
+      {:ok, payment_intent} -> fetch_latest_charge(payment_intent)
+      {:error, :not_found} -> {:error, :payment_intent_not_found, payment_intent_id}
+    end
+  end
+
+  defp fetch_latest_charge(%{id: payment_intent_id} = payment_intent) do
+    with charge_id when is_binary(charge_id) <- Map.get(payment_intent, :latest_charge),
+         {:ok, charge} <- Charges.get(charge_id) do
+      {:ok, charge}
+    else
+      _no_charge -> {:error, :payment_intent_without_charge, payment_intent_id}
+    end
+  end
+
+  defp present(value) when is_binary(value) and value != "", do: value
+  defp present(_value), do: nil
 
   defp resolve_refund_amount(params, charge) do
     refundable = refundable_amount(charge)

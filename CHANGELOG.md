@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   do. They previously ignored it and returned `requires_confirmation`. A
   refused confirmation creates no intent; a declined card on a SetupIntent
   leaves it in `requires_payment_method`, as the confirm endpoint does.
+- `POST /v1/refunds` accepts `payment_intent` in place of `charge` and refunds
+  the PaymentIntent's latest charge. It previously returned 400 "Missing
+  required parameter: charge".
 
 ## [1.6.1] - 2026-12-19
 
