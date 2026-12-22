@@ -30,6 +30,7 @@ defmodule PaperTiger.Resources.InvoiceItem do
   import PaperTiger.Resource
 
   alias PaperTiger.Store.InvoiceItems
+  alias PaperTiger.Store.Prices
 
   @doc """
   Creates a new invoice item.
@@ -37,8 +38,11 @@ defmodule PaperTiger.Resources.InvoiceItem do
   ## Required Parameters
 
   - customer - Customer ID
-  - amount - Amount in cents (integer)
-  - currency - Three-letter ISO currency code (e.g., "usd")
+
+  One of:
+  - amount and currency - Amount in cents and its three-letter ISO currency code
+  - pricing[price] (or the older top-level price) - Price ID; the amount is the
+    price's unit_amount times quantity, in the price's currency
 
   ## Optional Parameters
 
@@ -49,8 +53,9 @@ defmodule PaperTiger.Resources.InvoiceItem do
   """
   @spec create(Plug.Conn.t()) :: Plug.Conn.t()
   def create(conn) do
-    with {:ok, _params} <- validate_params(conn.params, [:customer, :amount, :currency]),
-         invoice_item = build_invoice_item(conn.params),
+    with {:ok, _params} <- validate_params(conn.params, [:customer]),
+         {:ok, price} <- resolve_price(conn.params),
+         invoice_item = build_invoice_item(conn.params, price),
          {:ok, invoice_item} <- InvoiceItems.insert(invoice_item) do
       maybe_store_idempotency(conn, invoice_item)
 
@@ -60,6 +65,24 @@ defmodule PaperTiger.Resources.InvoiceItem do
     else
       {:error, :invalid_params, field} ->
         missing_param_response(conn, field)
+
+      {:error, :price_not_found, price_id} ->
+        error_response(conn, PaperTiger.Error.not_found("price", price_id))
+    end
+  end
+
+  # A price reference replaces amount and currency. `pricing[price]` is the
+  # current parameter; the top-level `price` it superseded is still accepted.
+  defp resolve_price(params) do
+    case param(Map.get(params, :pricing), :price) || Map.get(params, :price) do
+      price_id when is_binary(price_id) and price_id != "" ->
+        case Prices.get(price_id) do
+          {:ok, price} -> {:ok, price}
+          {:error, :not_found} -> {:error, :price_not_found, price_id}
+        end
+
+      _no_price ->
+        with {:ok, _params} <- validate_params(params, [:amount, :currency]), do: {:ok, nil}
     end
   end
 
@@ -108,7 +131,17 @@ defmodule PaperTiger.Resources.InvoiceItem do
 
   ## Private Functions
 
-  defp build_invoice_item(params) do
+  defp build_invoice_item(params, %{} = price) do
+    quantity = get_integer(params, :quantity, 1)
+    unit_amount = price.unit_amount || 0
+
+    params
+    |> Map.merge(%{amount: unit_amount * quantity, currency: price.currency})
+    |> build_invoice_item(nil)
+    |> Map.merge(%{price: price, unit_amount_excluding_tax: unit_amount})
+  end
+
+  defp build_invoice_item(params, nil) do
     # Additional fields
     now = PaperTiger.now()
     amount = get_integer(params, :amount)

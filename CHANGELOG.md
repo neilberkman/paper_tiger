@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passed `product_data`, which Stripe does not accept on subscription items.
 - `POST /v1/prices` accepts `product_data` in place of `product` and creates
   the product in the same request.
+- `POST /v1/invoiceitems` accepts `pricing[price]`, or the older top-level
+  `price`, in place of `amount` and `currency`.
+- `POST /v1/coupons` no longer requires `id` (an 8-character id is generated)
+  or `duration` (it defaults to `once`).
+- `POST /v1/topups` no longer requires `description`.
 
 ## [1.6.1] - 2026-12-19
 
