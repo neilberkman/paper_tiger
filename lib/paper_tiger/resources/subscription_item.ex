@@ -47,6 +47,7 @@ defmodule PaperTiger.Resources.SubscriptionItem do
     with {:ok, _params} <- validate_params(conn.params, [:subscription, :price]),
          item = build_subscription_item(conn.params),
          {:ok, item} <- SubscriptionItems.insert(item) do
+      item = PaperTiger.Shapes.subscription_item(item)
       maybe_store_idempotency(conn, item)
 
       item
@@ -62,7 +63,18 @@ defmodule PaperTiger.Resources.SubscriptionItem do
   Retrieves a subscription item by ID.
   """
   @spec retrieve(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
-  def retrieve(conn, id), do: retrieve_response(conn, SubscriptionItems, "subscription_item", id)
+  def retrieve(conn, id) do
+    case SubscriptionItems.get(id) do
+      {:ok, item} ->
+        item
+        |> PaperTiger.Shapes.subscription_item()
+        |> maybe_expand(conn.params)
+        |> then(&json_response(conn, 200, &1))
+
+      {:error, :not_found} ->
+        error_response(conn, PaperTiger.Error.not_found("subscription_item", id))
+    end
+  end
 
   @doc """
   Updates a subscription item.
@@ -76,13 +88,24 @@ defmodule PaperTiger.Resources.SubscriptionItem do
   @spec update(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
   def update(conn, id) do
     with {:ok, existing} <- SubscriptionItems.get(id),
-         updates = merge_updates(existing, resolve_price(conn.params), [:id, :object, :created, :subscription]),
+         params = conn.params |> resolve_price() |> coerce_quantity(),
+         updates = merge_updates(existing, params, [:id, :object, :created, :subscription]),
          {:ok, updated} <- SubscriptionItems.update(updates) do
-      json_response(conn, 200, maybe_expand(updated, conn.params))
+      updated
+      |> PaperTiger.Shapes.subscription_item()
+      |> maybe_expand(conn.params)
+      |> then(&json_response(conn, 200, &1))
     else
       {:error, :not_found} -> error_response(conn, PaperTiger.Error.not_found("subscription_item", id))
     end
   end
+
+  # A form-encoded body carries the quantity as a string.
+  defp coerce_quantity(%{quantity: quantity} = params) when is_binary(quantity) do
+    Map.put(params, :quantity, to_integer(quantity))
+  end
+
+  defp coerce_quantity(params), do: params
 
   # A price ID (or legacy plan ID) in the update becomes the full price object
   defp resolve_price(%{price: price_id} = params) when is_binary(price_id) do
@@ -120,12 +143,14 @@ defmodule PaperTiger.Resources.SubscriptionItem do
           PaperTiger.Error.invalid_request("Missing required parameter", "subscription")
         )
 
-      _subscription ->
-        pagination_opts = parse_pagination_params(conn.params)
+      subscription_id ->
+        url = "/v1/subscription_items?subscription=#{subscription_id}"
 
-        result = SubscriptionItems.list(pagination_opts)
-
-        json_response(conn, 200, result)
+        :subscription
+        |> SubscriptionItems.find_by(subscription_id)
+        |> Enum.map(&PaperTiger.Shapes.subscription_item/1)
+        |> PaperTiger.List.paginate(conn.params |> parse_pagination_params() |> Map.put(:url, url))
+        |> then(&json_response(conn, 200, &1))
     end
   end
 

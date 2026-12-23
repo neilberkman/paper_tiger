@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   becomes the customer's `default_source`. Cards and bank accounts were
   previously reachable only at `/v1/cards` and `/v1/bank_accounts`, which are
   not Stripe paths; those remain.
+- Subscriptions, invoices and invoice line items now carry the fields of
+  Stripe's current API versions (`2025-03-31.basil` and later) alongside the
+  ones they already had, so an SDK pinned to either side reads what it
+  expects. Every field the `2026-12-16.endive` spec marks as always present
+  on these objects is now returned.
+  - Subscription: `billing_mode`, `currency`, `discounts`, `invoice_settings`
+    and the other always-present fields. Each item carries
+    `current_period_start` and `current_period_end`; the top-level pair and
+    `discount` remain.
+  - Invoice: `parent` (with `subscription_details.subscription` and the
+    subscription's `metadata`), `discounts`, `issuer`, `payment_settings`,
+    `total_taxes`, `customer_email` and `customer_name`, and the always-present
+    amounts and counters. `subscription`, `payment_intent`, `charge`, `paid`
+    and `tax` remain.
+  - Invoice line item: `object` is `line_item`, with `parent`, `pricing`,
+    `taxes`, `discounts` and `subtotal`. `price`, `proration`,
+    `subscription_item` and `type` remain.
 - `GET /v1/customers/:customer/payment_methods` and
   `GET /v1/customers/:customer/payment_methods/:payment_method`.
 - `GET /v1/balance`, computed from the account's balance transactions. Funds
@@ -84,6 +101,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `GET /v1/invoices` includes each invoice's line items. They were returned
+  only when an invoice was retrieved.
+- `GET /v1/subscription_items` returns the items of the subscription asked
+  for. It returned every subscription item.
+- `POST /v1/subscription_items/:id` stores `quantity` as an integer when it
+  arrives form-encoded.
 - `POST /v1/tokens` keeps the card and bank account details it is given. It
   read them with atom keys, so a token came back with no `last4`, no expiry
   and brand "Unknown".

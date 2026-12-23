@@ -673,15 +673,7 @@ defmodule PaperTiger.Resources.Subscription do
       SubscriptionItems.find_by(:subscription, subscription.id)
       |> Enum.sort_by(& &1.created, :asc)
 
-    %{
-      subscription
-      | items: %{
-          data: items,
-          has_more: false,
-          object: "list",
-          url: "/v1/subscription_items?subscription=#{subscription.id}"
-        }
-    }
+    PaperTiger.Shapes.with_items(subscription, items)
   end
 
   # Stripe treats update items as deltas: an id updates or deletes the named

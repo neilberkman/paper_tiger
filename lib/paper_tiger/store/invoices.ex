@@ -30,7 +30,8 @@ defmodule PaperTiger.Store.Invoices do
   use PaperTiger.Store,
     table: :paper_tiger_invoices,
     resource: "invoice",
-    prefix: "in"
+    prefix: "in",
+    shape: {PaperTiger.Shapes, :invoice}
 
   @doc """
   Returns all invoices without pagination.

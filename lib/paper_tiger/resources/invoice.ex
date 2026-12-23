@@ -124,7 +124,7 @@ defmodule PaperTiger.Resources.Invoice do
     case Invoices.get(id) do
       {:ok, _invoice} ->
         json_response(conn, 200, %{
-          data: InvoiceItems.find_by(:invoice, id),
+          data: :invoice |> InvoiceItems.find_by(id) |> Enum.map(&PaperTiger.Shapes.line_item/1),
           has_more: false,
           object: "list",
           url: "/v1/invoices/#{id}/lines"
@@ -224,7 +224,10 @@ defmodule PaperTiger.Resources.Invoice do
     # Build base invoice - charge is only included when present (not for draft invoices)
     invoices = get_filtered_invoices(customer, status, subscription)
 
-    result = PaperTiger.List.paginate(invoices, Map.put(pagination_opts, :url, "/v1/invoices"))
+    result =
+      invoices
+      |> PaperTiger.List.paginate(Map.put(pagination_opts, :url, "/v1/invoices"))
+      |> Map.update!(:data, fn page -> Enum.map(page, &load_invoice_lines/1) end)
 
     json_response(conn, 200, result)
   end
@@ -669,7 +672,7 @@ defmodule PaperTiger.Resources.Invoice do
   end
 
   defp load_invoice_lines(invoice) do
-    lines = InvoiceItems.find_by(:invoice, invoice.id)
+    lines = :invoice |> InvoiceItems.find_by(invoice.id) |> Enum.map(&PaperTiger.Shapes.line_item/1)
 
     %{
       invoice
