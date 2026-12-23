@@ -7,7 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- CI now covers every Elixir version `mix.exs` declares. Elixir 1.17.3 joins
+  the main matrix, and the hackney 1.x smoke test also runs on Elixir 1.16.3
+  with OTP 26, the only place 1.16 can run: the suite's test-only hackney 4.x
+  dependency chain needs OTP 27. The Elixir requirement is now written as
+  `~> 1.16`, which is what the longer expression already meant.
+- The GitHub Actions used by the workflows moved to their current major
+  versions.
+
 ### Fixed
+
+- PaperTiger compiles without warnings on Elixir 1.16 and 1.17. Loading init
+  data referred to the built-in `JSON` module, which exists only from Elixir
+  1.18; it now uses Jason, which is already a dependency.
 
 - A successful request to an endpoint that does not store its own response,
   such as `POST /v1/payment_intents/:id/confirm`, no longer leaves its

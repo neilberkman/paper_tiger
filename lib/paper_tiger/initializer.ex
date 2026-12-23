@@ -179,19 +179,9 @@ defmodule PaperTiger.Initializer do
     end
   end
 
-  defp decode_json(contents) do
-    # Try built-in JSON first (Elixir 1.18+), fall back to Jason
-    cond do
-      Code.ensure_loaded?(JSON) and function_exported?(JSON, :decode, 1) ->
-        JSON.decode(contents)
-
-      Code.ensure_loaded?(Jason) ->
-        Jason.decode(contents)
-
-      true ->
-        {:error, :no_json_library}
-    end
-  end
+  # Jason is a hard dependency. The built-in JSON module only exists from
+  # Elixir 1.18, and referring to it does not compile cleanly before that.
+  defp decode_json(contents), do: Jason.decode(contents)
 
   defp get_list(data, key) do
     # Support both atom and string keys
