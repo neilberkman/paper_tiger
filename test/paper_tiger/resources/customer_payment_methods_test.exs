@@ -28,6 +28,13 @@ defmodule PaperTiger.Resources.CustomerPaymentMethodsTest do
       assert Enum.map(listed["data"], & &1["id"]) == [card["id"]]
     end
 
+    test "ignores a type that is not a string", %{bank: bank, card: card, path: path} do
+      conn = request(:get, "#{path}?type[foo]=bar")
+
+      assert conn.status == 200
+      assert Enum.sort(Enum.map(json_response(conn)["data"], & &1["id"])) == Enum.sort([card["id"], bank["id"]])
+    end
+
     test "leaves out payment methods attached to other customers", %{card: card, path: path} do
       other = json_response(request(:post, "/v1/customers", %{"email" => "someone-else@example.test"}))
       attach(other, %{"type" => "card"})

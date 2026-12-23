@@ -51,6 +51,7 @@ defmodule PaperTiger.BillingEngine do
   alias PaperTiger.Store.PaymentIntents
   alias PaperTiger.Store.Plans
   alias PaperTiger.Store.Prices
+  alias PaperTiger.Store.SubscriptionItems
   alias PaperTiger.Store.Subscriptions
 
   require Logger
@@ -275,13 +276,39 @@ defmodule PaperTiger.BillingEngine do
   end
 
   defp get_subscription_amount(subscription) do
-    items = subscription[:items] || subscription["items"] || %{}
-    item_data = items[:data] || items["data"] || []
-
-    case item_data do
-      [first_item | _] -> get_price_amount(first_item[:price] || first_item["price"])
+    case subscription_items(subscription) do
       [] -> get_amount_from_plan(subscription)
+      items -> items_amount(items)
     end
+  end
+
+  # A subscription created over HTTP keeps its items in their own store and
+  # an empty list on its record. One inserted directly, as seeds and some
+  # tests do, may carry them on the record. The store wins when it has any.
+  defp subscription_items(subscription) do
+    case SubscriptionItems.find_by(:subscription, subscription.id) do
+      [] -> embedded_items(subscription)
+      items -> Enum.sort_by(items, & &1.created, :asc)
+    end
+  end
+
+  defp embedded_items(subscription) do
+    case subscription[:items] || subscription["items"] do
+      %{} = items -> items[:data] || items["data"] || []
+      _no_items -> []
+    end
+  end
+
+  # Every item's price times its quantity, in the first item's currency.
+  defp items_amount(items) do
+    Enum.reduce_while(items, {:ok, 0, nil}, fn item, {:ok, total, currency} ->
+      quantity = item[:quantity] || item["quantity"] || 1
+
+      case get_price_amount(item[:price] || item["price"]) do
+        {:ok, unit_amount, item_currency} -> {:cont, {:ok, total + unit_amount * quantity, currency || item_currency}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   defp get_amount_from_plan(subscription) do
@@ -551,10 +578,7 @@ defmodule PaperTiger.BillingEngine do
   end
 
   defp get_interval_from_items(subscription) do
-    items = subscription[:items] || %{}
-    item_data = items[:data] || []
-
-    case item_data do
+    case subscription_items(subscription) do
       [first | _] ->
         price = first[:price]
 

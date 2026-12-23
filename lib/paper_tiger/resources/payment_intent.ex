@@ -36,8 +36,11 @@ defmodule PaperTiger.Resources.PaymentIntent do
   alias PaperTiger.Resources.ConfirmationToken
   alias PaperTiger.Resources.PaymentMethod
   alias PaperTiger.Search
+  alias PaperTiger.Store.BankAccounts
+  alias PaperTiger.Store.Cards
   alias PaperTiger.Store.PaymentIntents
-  alias PaperTiger.Store.PaymentMethods
+  alias PaperTiger.Store.Sources
+  alias PaperTiger.Store.Tokens
 
   @cancelable_statuses ~w(requires_payment_method requires_capture requires_confirmation requires_action processing)
   @cancellation_reasons ~w(duplicate fraudulent requested_by_customer abandoned)
@@ -286,6 +289,20 @@ defmodule PaperTiger.Resources.PaymentIntent do
     error_response(conn, %{error | code: "payment_intent_unexpected_state"})
   end
 
+  defp confirmation_error_response(conn, {:error, :payment_method_not_attached, payment_method_id}) do
+    error =
+      PaperTiger.Error.invalid_request(
+        "The customer does not have a payment method with the ID #{payment_method_id}. " <>
+          "The payment method must be attached to the customer."
+      )
+
+    error_response(conn, %{error | code: "resource_missing", param: "payment_method"})
+  end
+
+  defp confirmation_error_response(conn, {:error, :source_not_found, source_id}) do
+    error_response(conn, %{PaperTiger.Error.not_found("source", source_id) | param: "source"})
+  end
+
   defp confirmation_error_response(conn, {:error, :return_url_required}) do
     error_response(
       conn,
@@ -463,12 +480,17 @@ defmodule PaperTiger.Resources.PaymentIntent do
         end
 
       present?(Map.get(payment_intent, :payment_method)) ->
-        with {:ok, payment_method} <- fetch_payment_method(payment_intent.payment_method) do
+        with {:ok, payment_method} <- fetch_payment_method(payment_intent.payment_method),
+             :ok <- validate_owner(payment_method, Map.get(payment_intent, :customer)) do
           {:ok, payment_intent, payment_method}
         end
 
       present?(Map.get(params, :source) || Map.get(payment_intent, :source)) ->
-        {:ok, maybe_replace(payment_intent, :source, params), nil}
+        payment_intent = maybe_replace(payment_intent, :source, params)
+
+        with :ok <- validate_source_exists(payment_intent.source) do
+          {:ok, payment_intent, nil}
+        end
 
       true ->
         {:error, :missing_payment_method}
@@ -493,15 +515,27 @@ defmodule PaperTiger.Resources.PaymentIntent do
   end
 
   defp fetch_payment_method(payment_method_id) do
-    with {:error, :not_found} <- PaymentMethods.get(payment_method_id),
-         true <- payment_method_id in PaperTiger.TestTokens.payment_method_ids(),
-         {:ok, _stats} = PaperTiger.TestTokens.load(),
-         {:ok, payment_method} <- PaymentMethods.get(payment_method_id) do
-      {:ok, payment_method}
-    else
+    case PaymentMethod.fetch(payment_method_id) do
       {:ok, payment_method} -> {:ok, payment_method}
-      _not_found -> {:error, :payment_method_not_found, payment_method_id}
+      {:error, :not_found} -> {:error, :payment_method_not_found, payment_method_id}
     end
+  end
+
+  # A payment method attached to one customer cannot pay for another's
+  # PaymentIntent. One attached to nobody can pay for anyone's.
+  defp validate_owner(%{customer: owner, id: id}, customer) when is_binary(owner) and is_binary(customer) do
+    if owner == customer, do: :ok, else: {:error, :payment_method_not_attached, id}
+  end
+
+  defp validate_owner(_payment_method, _customer), do: :ok
+
+  # A legacy source is a token, a card, a bank account or a Source.
+  defp validate_source_exists(source_id) do
+    known? =
+      source_id in PaperTiger.TestTokens.token_ids() or
+        Enum.any?([Tokens, Cards, BankAccounts, Sources], &match?({:ok, _source}, &1.get(source_id)))
+
+    if known?, do: :ok, else: {:error, :source_not_found, source_id}
   end
 
   defp validate_cancellation_reason(nil), do: {:ok, nil}

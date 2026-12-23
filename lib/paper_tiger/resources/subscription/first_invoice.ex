@@ -16,21 +16,34 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
   With `payment_behavior: error_if_incomplete` the last two rows refuse the
   request instead, and no subscription is created.
 
+  A credential counts as something to charge only if it exists and is not
+  attached to a different customer. One that fails that test is treated as
+  nothing to charge.
+
   ## The `status` parameter
 
   `status` on subscription create is a PaperTiger extension for seeding a
-  subscription in a given state. It still gets a first invoice, shaped to
-  agree with the status asked for: a status that means payment is owed
-  (`incomplete`, `incomplete_expired`, `past_due`, `unpaid`) gets an open
-  invoice; any other status gets a paid one, charged to the payment method
-  when there is one and marked paid out of band when there is not.
+  subscription in a given state. It sets the subscription's status whatever
+  the invoice turns out to be. The first three rows above are decided before
+  it is looked at: a trial or an amount of 0 is paid for 0, and
+  `send_invoice` is open. Past those, where there is an amount to collect by
+  charging, the invoice is shaped to agree with the status: a status that
+  means payment is owed (`incomplete`, `incomplete_expired`, `past_due`,
+  `unpaid`) gets an open invoice, and any other status gets a paid one,
+  charged to the credential when it can be and marked paid out of band when
+  it cannot.
 
-  ## Two steps
+  ## Three steps
 
-  `plan/4` decides and writes nothing. `issue/1` writes the invoice, its
-  lines, the PaymentIntent and the Charge, and emits their events. The caller
-  emits `customer.subscription.created` between the two, so that event
-  carries the final status and comes before the invoice's.
+  `plan/4` decides and writes nothing. `store/1` writes the invoice, its
+  lines and its PaymentIntent, all as they stand before any payment, and
+  emits nothing. `settle/1` emits the events in the order Stripe does, takes
+  the payment, and updates the objects as it goes, so each event carries its
+  object as it was at that point.
+
+  The caller emits `customer.subscription.created` between `store/1` and
+  `settle/1`: by then the invoice it names exists, and the event comes before
+  the invoice's own.
   """
 
   import PaperTiger.Resource, only: [generate_id: 1]
@@ -39,10 +52,13 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
   alias PaperTiger.ChargeHelper
   alias PaperTiger.Discounts
   alias PaperTiger.Proration
+  alias PaperTiger.Resources.PaymentMethod
+  alias PaperTiger.Store.BankAccounts
+  alias PaperTiger.Store.Cards
   alias PaperTiger.Store.InvoiceItems
   alias PaperTiger.Store.Invoices
   alias PaperTiger.Store.PaymentIntents
-  alias PaperTiger.Store.PaymentMethods
+  alias PaperTiger.Store.Sources
   alias PaperTiger.Store.SubscriptionItems
 
   @payment_owed_statuses ~w(incomplete incomplete_expired past_due unpaid)
@@ -69,11 +85,12 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
   @type credential :: {:payment_method | :source, String.t()} | nil
 
   @type plan :: %{
-          credential: credential(),
-          invoice: map(),
-          lines: [map()],
-          outcome: outcome(),
-          subscription_status: String.t()
+          optional(:payment_intent) => map() | nil,
+          required(:credential) => credential(),
+          required(:invoice) => map(),
+          required(:lines) => [map()],
+          required(:outcome) => outcome(),
+          required(:subscription_status) => String.t()
         }
 
   @doc """
@@ -85,6 +102,7 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
   """
   @spec plan(map(), map(), credential(), String.t() | nil) :: plan()
   def plan(subscription, params, credential, explicit_status) do
+    credential = chargeable(credential, subscription.customer)
     invoice_id = generate_id("in")
     trial? = not is_nil(Map.get(subscription, :trial_end))
     lines = build_lines(subscription, invoice_id, trial?)
@@ -126,18 +144,39 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
   end
 
   @doc """
-  Writes the planned invoice, its lines, and whatever payment the outcome
-  calls for, and emits their events. Returns the stored invoice.
+  Writes the planned invoice, its lines and, when the outcome involves a
+  payment, its PaymentIntent. Everything is stored as it stands before any
+  payment is taken, and no event is emitted. Returns the plan with the stored
+  invoice and PaymentIntent.
   """
-  @spec issue(plan()) :: map()
-  def issue(%{invoice: invoice, lines: lines} = plan) do
+  @spec store(plan()) :: plan()
+  def store(%{invoice: invoice, lines: lines} = plan) do
     Enum.each(lines, &InvoiceItems.insert/1)
-    {:ok, invoice} = Invoices.insert(invoice)
+    payment_intent = insert_payment_intent(plan)
 
+    {:ok, invoice} =
+      invoice
+      |> Map.put(:payment_intent, payment_intent && payment_intent.id)
+      |> Invoices.insert()
+
+    Map.merge(plan, %{invoice: invoice, payment_intent: payment_intent})
+  end
+
+  @doc """
+  Emits the stored invoice's events, takes whatever payment the outcome calls
+  for, and updates the invoice, PaymentIntent and Charge to match. Returns
+  the invoice as it ends up.
+  """
+  @spec settle(plan()) :: map()
+  def settle(%{invoice: invoice, payment_intent: payment_intent} = plan) do
     :telemetry.execute([:paper_tiger, :invoice, :created], %{}, %{object: invoice})
     :telemetry.execute([:paper_tiger, :invoice, :finalized], %{}, %{object: invoice})
 
-    settle(plan, invoice)
+    if payment_intent do
+      :telemetry.execute([:paper_tiger, :payment_intent, :created], %{}, %{object: payment_intent})
+    end
+
+    settle_outcome(plan)
   end
 
   ## Deciding
@@ -168,7 +207,7 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
   # decline test cards. A test card that has never been used is not in the
   # store yet, so the test set is loaded on demand.
   defp declining_payment_method({:payment_method, id}) do
-    with {:ok, payment_method} <- fetch_payment_method(id),
+    with {:ok, payment_method} <- PaymentMethod.fetch(id),
          decline_code when is_binary(decline_code) <-
            payment_method |> Map.get(:metadata, %{}) |> Map.get(:_paper_tiger_decline_code) do
       {payment_method, decline_code}
@@ -179,13 +218,33 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
 
   defp declining_payment_method(_source_or_nil), do: nil
 
-  defp fetch_payment_method(id) do
-    with {:error, :not_found} <- PaymentMethods.get(id),
-         true <- id in PaperTiger.TestTokens.payment_method_ids() do
-      {:ok, _stats} = PaperTiger.TestTokens.load()
-      PaymentMethods.get(id)
+  # A credential is charged only if it exists and is not another customer's.
+  # Anything else is nothing to charge, where it used to be a fabricated
+  # successful payment.
+  defp chargeable({:payment_method, id} = credential, customer_id) do
+    case PaymentMethod.fetch(id) do
+      {:ok, payment_method} -> if(owned_by?(payment_method, customer_id), do: credential)
+      {:error, :not_found} -> nil
     end
   end
+
+  defp chargeable({:source, id} = credential, customer_id) do
+    [Cards, BankAccounts, Sources]
+    |> Enum.find_value(fn store ->
+      case store.get(id) do
+        {:ok, source} -> source
+        {:error, :not_found} -> nil
+      end
+    end)
+    |> case do
+      nil -> nil
+      source -> if(owned_by?(source, customer_id), do: credential)
+    end
+  end
+
+  defp chargeable(nil, _customer_id), do: nil
+
+  defp owned_by?(object, customer_id), do: Map.get(object, :customer) in [nil, customer_id]
 
   ## Building
 
@@ -249,16 +308,16 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
   defp discount_amounts(%{id: discount_id}, amount) when amount > 0, do: [%{amount: amount, discount: discount_id}]
   defp discount_amounts(_discount, _amount), do: []
 
+  # The invoice as it is finalized: open, with nothing paid or attempted yet.
   defp build_invoice(invoice_id, subscription, params, amounts, outcome) do
     now = PaperTiger.now()
-    paid? = paid?(outcome)
 
     %{
       amount_due: amounts.total,
-      amount_paid: if(paid?, do: amounts.total, else: 0),
-      amount_remaining: if(paid?, do: 0, else: amounts.total),
-      attempt_count: if(attempted?(outcome), do: 1, else: 0),
-      attempted: attempted?(outcome),
+      amount_paid: 0,
+      amount_remaining: amounts.total,
+      attempt_count: 0,
+      attempted: false,
       auto_advance: false,
       automatic_tax: AutomaticTax.automatic_tax(params, :invoice),
       billing_reason: "subscription_create",
@@ -276,16 +335,16 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
       metadata: %{},
       number: generate_id("inv"),
       object: "invoice",
-      paid: paid?,
-      paid_out_of_band: outcome == :paid_out_of_band,
+      paid: false,
+      paid_out_of_band: false,
       payment_intent: nil,
       period_end: now + 30 * 86_400,
       period_start: now,
-      status: if(paid?, do: "paid", else: "open"),
+      status: "open",
       status_transitions: %{
         finalized_at: now,
         marked_uncollectible_at: nil,
-        paid_at: if(paid?, do: now),
+        paid_at: nil,
         voided_at: nil
       },
       subscription: subscription.id,
@@ -297,12 +356,6 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
     }
   end
 
-  defp paid?(outcome), do: outcome in [:nothing_to_pay, :charged, :paid_out_of_band]
-
-  defp attempted?(:charged), do: true
-  defp attempted?({:declined, _payment_method, _decline_code}), do: true
-  defp attempted?(_outcome), do: false
-
   defp due_date(subscription, :sent, now) do
     now + (Map.get(subscription, :days_until_due) || @default_days_until_due) * 86_400
   end
@@ -311,32 +364,34 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
 
   ## Settling
 
-  defp settle(%{outcome: outcome}, invoice) when outcome in [:nothing_to_pay, :paid_out_of_band] do
-    emit_paid(invoice)
+  defp settle_outcome(%{invoice: invoice, outcome: :nothing_to_pay}), do: mark_paid(invoice, %{})
+
+  defp settle_outcome(%{invoice: invoice, outcome: :paid_out_of_band}) do
+    mark_paid(invoice, %{paid_out_of_band: true})
   end
 
-  defp settle(%{outcome: :sent}, invoice), do: invoice
+  defp settle_outcome(%{invoice: invoice, outcome: :sent}), do: invoice
+  defp settle_outcome(%{invoice: invoice, outcome: :awaiting_payment}), do: invoice
 
-  defp settle(%{outcome: :charged} = plan, invoice) do
-    payment_intent = insert_payment_intent(plan, invoice, "succeeded")
-    :telemetry.execute([:paper_tiger, :payment_intent, :succeeded], %{}, %{object: payment_intent})
+  defp settle_outcome(%{invoice: invoice, outcome: :charged, payment_intent: payment_intent}) do
+    {:ok, succeeded} =
+      payment_intent
+      |> Map.merge(%{amount_received: invoice.total, status: "succeeded"})
+      |> PaymentIntents.update()
 
-    {:ok, charge} = ChargeHelper.create_for_payment_intent(payment_intent)
+    # Stores the charge on the PaymentIntent and emits charge.succeeded.
+    {:ok, charge} = ChargeHelper.create_for_payment_intent(succeeded)
+    {:ok, succeeded} = PaymentIntents.get(succeeded.id)
+    :telemetry.execute([:paper_tiger, :payment_intent, :succeeded], %{}, %{object: succeeded})
 
-    invoice
-    |> link_payment(payment_intent, charge)
-    |> emit_paid()
+    mark_paid(invoice, %{attempt_count: 1, attempted: true, charge: charge.id})
   end
 
-  defp settle(%{outcome: :awaiting_payment} = plan, invoice) do
-    payment_intent = insert_payment_intent(plan, invoice, "requires_payment_method")
-    link_payment(invoice, payment_intent, nil)
-  end
-
-  defp settle(%{outcome: {:declined, payment_method, decline_code}} = plan, invoice) do
+  defp settle_outcome(%{invoice: invoice, outcome: {:declined, payment_method, decline_code}} = plan) do
     error = PaperTiger.Error.card_declined(code: decline_code)
-    payment_intent = insert_payment_intent(plan, invoice, "requires_payment_method")
-    {:ok, charge} = ChargeHelper.create_failed_for_payment_intent(payment_intent, error)
+
+    # Emits charge.failed.
+    {:ok, charge} = ChargeHelper.create_failed_for_payment_intent(plan.payment_intent, error)
 
     last_payment_error =
       error
@@ -345,26 +400,59 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
       |> Map.merge(%{charge: charge.id, payment_method: payment_method})
 
     {:ok, failed} =
-      payment_intent
-      |> Map.merge(%{last_payment_error: last_payment_error, latest_charge: charge.id, payment_method: nil})
+      plan.payment_intent
+      |> Map.merge(%{
+        last_payment_error: last_payment_error,
+        latest_charge: charge.id,
+        payment_method: nil,
+        status: "requires_payment_method"
+      })
       |> PaymentIntents.update()
 
     :telemetry.execute([:paper_tiger, :payment_intent, :payment_failed], %{}, %{object: failed})
 
-    invoice = link_payment(invoice, failed, charge)
+    {:ok, invoice} =
+      invoice
+      |> Map.merge(%{attempt_count: 1, attempted: true, charge: charge.id})
+      |> Invoices.update()
+
     :telemetry.execute([:paper_tiger, :invoice, :payment_failed], %{}, %{object: invoice})
     invoice
   end
 
-  defp insert_payment_intent(%{credential: credential}, invoice, status) do
+  defp mark_paid(invoice, changes) do
+    now = PaperTiger.now()
+
+    {:ok, paid} =
+      invoice
+      |> Map.merge(%{
+        amount_paid: invoice.total,
+        amount_remaining: 0,
+        paid: true,
+        status: "paid",
+        status_transitions: Map.put(invoice.status_transitions, :paid_at, now)
+      })
+      |> Map.merge(changes)
+      |> Invoices.update()
+
+    :telemetry.execute([:paper_tiger, :invoice, :paid], %{}, %{object: paid})
+    :telemetry.execute([:paper_tiger, :invoice, :payment_succeeded], %{}, %{object: paid})
+    paid
+  end
+
+  # The PaymentIntent as it is created, before the payment is attempted: a
+  # credential to charge leaves it ready to confirm, none leaves it waiting
+  # for a payment method.
+  defp insert_payment_intent(%{outcome: outcome}) when outcome in [:nothing_to_pay, :paid_out_of_band, :sent], do: nil
+
+  defp insert_payment_intent(%{credential: credential, invoice: invoice}) do
     id = generate_id("pi")
-    succeeded? = status == "succeeded"
 
     {:ok, payment_intent} =
       PaymentIntents.insert(%{
         amount: invoice.total,
         amount_capturable: 0,
-        amount_received: if(succeeded?, do: invoice.total, else: 0),
+        amount_received: 0,
         canceled_at: nil,
         cancellation_reason: nil,
         capture_method: "automatic",
@@ -384,28 +472,12 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
         payment_method: credential_id(credential, :payment_method),
         payment_method_types: ["card"],
         source: credential_id(credential, :source),
-        status: status
+        status: if(credential, do: "requires_confirmation", else: "requires_payment_method")
       })
 
-    :telemetry.execute([:paper_tiger, :payment_intent, :created], %{}, %{object: payment_intent})
     payment_intent
   end
 
   defp credential_id({type, id}, type), do: id
   defp credential_id(_credential, _type), do: nil
-
-  defp link_payment(invoice, payment_intent, charge) do
-    {:ok, invoice} =
-      invoice
-      |> Map.merge(%{charge: charge && charge.id, payment_intent: payment_intent.id})
-      |> Invoices.update()
-
-    invoice
-  end
-
-  defp emit_paid(invoice) do
-    :telemetry.execute([:paper_tiger, :invoice, :paid], %{}, %{object: invoice})
-    :telemetry.execute([:paper_tiger, :invoice, :payment_succeeded], %{}, %{object: invoice})
-    invoice
-  end
 end

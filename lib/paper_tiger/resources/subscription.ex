@@ -42,6 +42,7 @@ defmodule PaperTiger.Resources.Subscription do
   alias PaperTiger.AutomaticTax
   alias PaperTiger.Discounts
   alias PaperTiger.Proration
+  alias PaperTiger.Resources.PaymentMethod
   alias PaperTiger.Resources.Price
   alias PaperTiger.Resources.Subscription.FirstInvoice
   alias PaperTiger.Search
@@ -82,6 +83,7 @@ defmodule PaperTiger.Resources.Subscription do
     with {:ok, _params} <- validate_params(conn.params, [:customer, :items]),
          customer_id = Map.get(conn.params, :customer),
          :ok <- validate_customer_exists(customer_id),
+         :ok <- validate_default_payment_method(conn.params, customer_id),
          items = Map.get(conn.params, :items),
          :ok <- validate_inline_prices(items),
          :ok <- validate_prices_exist(items),
@@ -99,19 +101,19 @@ defmodule PaperTiger.Resources.Subscription do
            |> FirstInvoice.refusal(params)
            |> discard_subscription_on_error(subscription, inline_prices) do
       emit_inline_prices_created(inline_prices)
+      first_invoice = FirstInvoice.store(first_invoice)
 
       {:ok, subscription} =
         subscription
         |> Map.merge(%{latest_invoice: first_invoice.invoice.id, status: first_invoice.subscription_status})
         |> Subscriptions.update()
 
-      maybe_store_idempotency(conn, subscription)
-
-      # Planned before this event and issued after it, so the event carries the
-      # subscription's final status and comes ahead of the invoice's own events.
+      # The invoice is stored before this event, so the invoice the event
+      # names exists, and settled after it, so the event comes ahead of the
+      # invoice's own.
       subscription_with_items = load_subscription_items(subscription)
       :telemetry.execute([:paper_tiger, :subscription, :created], %{}, %{object: subscription_with_items})
-      FirstInvoice.issue(first_invoice)
+      FirstInvoice.settle(first_invoice)
 
       subscription_with_items
       |> maybe_expand(conn.params)
@@ -177,7 +179,9 @@ defmodule PaperTiger.Resources.Subscription do
          # Everything that reads the other params runs before the inline prices
          # are inserted, so a malformed value cannot raise with a price in the
          # store. The item steps after it discard the prices when they refuse.
-         coerced_params = coerce_update_params(conn.params),
+         # The items go to their own store. Merged into the record, the raw
+         # request list replaced its items list object.
+         coerced_params = conn.params |> Map.delete(:items) |> coerce_update_params(),
          updated = merge_updates(existing, coerced_params),
          updated = maybe_update_discount(updated, conn.params),
          updated = maybe_activate_subscription_after_trial(updated),
@@ -324,9 +328,28 @@ defmodule PaperTiger.Resources.Subscription do
   Only a subscription whose status is `paused` can be resumed. It becomes
   `active`, and unless `billing_cycle_anchor` is `unchanged` a new billing
   period starts now, which is Stripe's default.
+
+  Stripe issues an invoice for the new period and keeps the subscription
+  paused until it is paid. That is not modelled: no invoice is issued here,
+  `proration_behavior` and `proration_date` are ignored, and the subscription
+  becomes active at once.
   """
   @spec resume(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
   def resume(conn, id) do
+    case validate_resume_anchor(Map.get(conn.params, :billing_cycle_anchor)) do
+      :ok -> resume_paused(conn, id)
+      {:error, error} -> error_response(conn, error)
+    end
+  end
+
+  defp validate_resume_anchor(anchor) when anchor in [nil, "now", "unchanged"], do: :ok
+
+  defp validate_resume_anchor(_anchor) do
+    error = PaperTiger.Error.invalid_request("Invalid billing_cycle_anchor: must be one of now or unchanged")
+    {:error, %{error | param: "billing_cycle_anchor"}}
+  end
+
+  defp resume_paused(conn, id) do
     case Subscriptions.get(id) do
       {:ok, %{status: "paused"} = subscription} ->
         {:ok, resumed} = subscription |> resume_subscription(conn.params) |> Subscriptions.update()
@@ -540,6 +563,34 @@ defmodule PaperTiger.Resources.Subscription do
     case Customers.get(customer_id) do
       {:ok, _customer} -> :ok
       {:error, :not_found} -> {:error, :customer_not_found, customer_id}
+    end
+  end
+
+  # Stripe refuses a default_payment_method that does not exist or that is
+  # attached to another customer. One attached to nobody is let through, so
+  # `pm_card_visa` can be named without an attach call first.
+  defp validate_default_payment_method(params, customer_id) do
+    case Map.get(params, :default_payment_method) do
+      id when is_binary(id) and id != "" ->
+        case PaymentMethod.fetch(id) do
+          {:ok, %{customer: owner}} when owner in [nil, customer_id] ->
+            :ok
+
+          {:ok, _attached_elsewhere} ->
+            error =
+              PaperTiger.Error.invalid_request(
+                "The customer does not have a payment method with the ID #{id}. " <>
+                  "The payment method must be attached to the customer."
+              )
+
+            {:error, %{error | code: "resource_missing", param: "default_payment_method"}}
+
+          {:error, :not_found} ->
+            {:error, %{PaperTiger.Error.not_found("payment_method", id) | param: "default_payment_method"}}
+        end
+
+      _not_given ->
+        :ok
     end
   end
 

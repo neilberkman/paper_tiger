@@ -65,6 +65,24 @@ defmodule PaperTiger.Resources.CustomerSourceTest do
       assert bank_account["status"] == "new"
     end
 
+    test "uses a created token once, and a named test token any number of times", %{path: path} do
+      token =
+        request(:post, "/v1/tokens", %{
+          "card" => %{"exp_month" => "12", "exp_year" => "2031", "number" => "4242424242424242"}
+        })
+        |> json_response()
+
+      assert request(:post, "#{path}/sources", %{"source" => token["id"]}).status == 200
+      assert json_response(request(:get, "/v1/tokens/#{token["id"]}"))["used"] == true
+
+      reused = request(:post, "#{path}/sources", %{"source" => token["id"]})
+      assert reused.status == 400
+      assert json_response(reused)["error"]["code"] == "token_already_used"
+
+      assert request(:post, "#{path}/sources", %{"source" => "tok_visa"}).status == 200
+      assert request(:post, "#{path}/sources", %{"source" => "tok_visa"}).status == 200
+    end
+
     test "leaves the default source alone when the customer already has one", %{path: path} do
       first = json_response(request(:post, "#{path}/sources", %{"source" => "tok_visa"}))
       _second = json_response(request(:post, "#{path}/sources", %{"source" => "tok_mastercard"}))
@@ -123,17 +141,27 @@ defmodule PaperTiger.Resources.CustomerSourceTest do
 
       assert conn.status == 200
       updated = json_response(conn)
-      assert updated["exp_year"] == "2040"
+      assert updated["exp_year"] == 2040
       assert updated["name"] == "Jane Doe"
       assert updated["last4"] == "4242"
     end
 
     test "verifies a bank account, and refuses to verify a card", %{bank_account: bank_account, card: card, path: path} do
-      conn = request(:post, "#{path}/sources/#{bank_account["id"]}/verify", %{"amounts" => ["32", "45"]})
+      verify = fn amounts -> request(:post, "#{path}/sources/#{bank_account["id"]}/verify", amounts) end
+
+      assert verify.(%{}).status == 400
+      assert verify.(%{"amounts" => ["32"]}).status == 400
+
+      wrong = verify.(%{"amounts" => ["1", "2"]})
+      assert wrong.status == 400
+      assert json_response(wrong)["error"]["code"] == "bank_account_verification_failed"
+      assert json_response(request(:get, "#{path}/sources/#{bank_account["id"]}"))["status"] == "new"
+
+      conn = verify.(%{"amounts" => ["45", "32"]})
       assert conn.status == 200
       assert json_response(conn)["status"] == "verified"
 
-      conn = request(:post, "#{path}/sources/#{card["id"]}/verify", %{})
+      conn = request(:post, "#{path}/sources/#{card["id"]}/verify", %{"amounts" => ["32", "45"]})
       assert conn.status == 400
     end
 
@@ -184,7 +212,7 @@ defmodule PaperTiger.Resources.CustomerSourceTest do
         })
         |> json_response()
 
-      conn = request(:post, "#{path}/bank_accounts/#{bank_account["id"]}/verify", %{})
+      conn = request(:post, "#{path}/bank_accounts/#{bank_account["id"]}/verify", %{"amounts" => ["32", "45"]})
       assert conn.status == 200
       assert json_response(conn)["status"] == "verified"
     end

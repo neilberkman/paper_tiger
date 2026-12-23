@@ -169,6 +169,41 @@ defmodule PaperTiger.Resources.PaymentIntentConfirmTest do
       assert json_response(conn)["status"] == "succeeded"
     end
 
+    test "refuses a payment method attached to another customer" do
+      owner = json_response(request(:post, "/v1/customers", %{"email" => "owner@example.com"}))
+      payer = json_response(request(:post, "/v1/customers", %{"email" => "payer@example.com"}))
+
+      payment_method = json_response(request(:post, "/v1/payment_methods", %{"type" => "card"}))
+      request(:post, "/v1/payment_methods/#{payment_method["id"]}/attach", %{"customer" => owner["id"]})
+
+      pi =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 1000,
+          "currency" => "usd",
+          "customer" => payer["id"],
+          "payment_method" => payment_method["id"]
+        })
+        |> json_response()
+
+      conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm")
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["message"] =~ "must be attached to the customer"
+      assert json_response(request(:get, "/v1/charges"))["data"] == []
+    end
+
+    test "returns 404 for a legacy source that does not exist" do
+      pi =
+        request(:post, "/v1/payment_intents", %{"amount" => 1000, "currency" => "usd", "source" => "src_missing"})
+        |> json_response()
+
+      conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm")
+
+      assert conn.status == 404
+      assert json_response(conn)["error"]["param"] == "source"
+      assert json_response(request(:get, "/v1/charges"))["data"] == []
+    end
+
     test "refuses confirm=true at creation with no payment method, and creates nothing" do
       conn = request(:post, "/v1/payment_intents", %{"amount" => 1000, "confirm" => true, "currency" => "usd"})
 

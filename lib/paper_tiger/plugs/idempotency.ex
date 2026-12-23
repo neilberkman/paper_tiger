@@ -98,9 +98,10 @@ defmodule PaperTiger.Plugs.Idempotency do
   # for a request that fails validation and replays the saved error for one
   # that failed later, and running again reproduces both.
   #
-  # A success is saved for replay. Create handlers store their own response;
-  # this covers the endpoints that do not, such as confirm, capture and pay,
-  # where running the retry again would repeat the action.
+  # A success is saved for replay, from the body actually sent. Saving it here
+  # rather than in each handler means a replay is byte-for-byte the first
+  # response, every endpoint is covered, and nothing is replayable until the
+  # request has finished.
   defp settle_reservation(%{status: status} = conn, key, _fingerprint) when is_integer(status) and status >= 400 do
     PaperTiger.Idempotency.release(key)
     conn
@@ -108,7 +109,7 @@ defmodule PaperTiger.Plugs.Idempotency do
 
   defp settle_reservation(%{status: status} = conn, key, fingerprint) when status in 200..299 do
     case decode_json_object(conn.resp_body) do
-      {:ok, response} -> PaperTiger.Idempotency.store_reserved(key, response, fingerprint)
+      {:ok, response} -> PaperTiger.Idempotency.store(key, response, fingerprint)
       :error -> PaperTiger.Idempotency.release(key)
     end
 

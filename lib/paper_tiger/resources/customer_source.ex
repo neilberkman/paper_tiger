@@ -129,13 +129,16 @@ defmodule PaperTiger.Resources.CustomerSource do
   end
 
   @doc """
-  Verifies a bank account. Stripe checks two microdeposit `amounts`; any pair
-  is accepted here, and the account moves to `verified`.
+  Verifies a bank account from the two microdeposit `amounts`.
+
+  Stripe's test mode sends 32 and 45, so those are the amounts that verify;
+  in either order. Anything else is refused, as a wrong guess is.
   """
   @spec verify(Plug.Conn.t(), String.t(), String.t()) :: Plug.Conn.t()
   def verify(conn, customer_id, id) do
     with {:ok, _customer} <- fetch_customer(customer_id),
-         {:ok, %{object: "bank_account"} = bank_account, _store} <- fetch_owned(customer_id, id, :any) do
+         {:ok, %{object: "bank_account"} = bank_account, _store} <- fetch_owned(customer_id, id, :any),
+         :ok <- validate_microdeposits(Map.get(conn.params, :amounts)) do
       {:ok, verified} = bank_account |> Map.put(:status, "verified") |> BankAccounts.update()
       json_response(conn, 200, verified)
     else
@@ -148,6 +151,30 @@ defmodule PaperTiger.Resources.CustomerSource do
   end
 
   ## Private Functions
+
+  @microdeposit_amounts [32, 45]
+
+  defp validate_microdeposits(amounts) when is_list(amounts) do
+    case Enum.map(amounts, &to_integer(&1, nil)) do
+      [first, second] when is_integer(first) and is_integer(second) ->
+        if Enum.sort([first, second]) == @microdeposit_amounts do
+          :ok
+        else
+          error =
+            PaperTiger.Error.invalid_request(
+              "The amounts provided do not match the amounts that were sent to the bank account."
+            )
+
+          {:error, %{error | code: "bank_account_verification_failed"}}
+        end
+
+      _not_two_integers ->
+        {:error, PaperTiger.Error.invalid_request("Invalid array", :amounts)}
+    end
+  end
+
+  defp validate_microdeposits(_missing),
+    do: {:error, PaperTiger.Error.invalid_request("Missing required parameter", :amounts)}
 
   defp fetch_customer(customer_id) do
     case Customers.get(customer_id) do
@@ -180,9 +207,18 @@ defmodule PaperTiger.Resources.CustomerSource do
 
   defp attach(customer_id, token_id, params, kind) when is_binary(token_id) do
     case fetch_token(token_id) do
-      {:ok, %{card: %{} = card}} -> insert(:card, customer_id, card, params, kind)
-      {:ok, %{bank_account: %{} = bank_account}} -> insert(:bank_account, customer_id, bank_account, params, kind)
-      _not_a_token -> {:error, PaperTiger.Error.not_found("token", token_id)}
+      {:ok, %{used: true}} ->
+        error = PaperTiger.Error.invalid_request("You cannot use a Stripe token more than once: #{token_id}.")
+        {:error, %{error | code: "token_already_used"}}
+
+      {:ok, %{card: %{} = card} = token} ->
+        :card |> insert(customer_id, card, params, kind) |> consume(token)
+
+      {:ok, %{bank_account: %{} = bank_account} = token} ->
+        :bank_account |> insert(customer_id, bank_account, params, kind) |> consume(token)
+
+      _not_a_token ->
+        {:error, PaperTiger.Error.not_found("token", token_id)}
     end
   end
 
@@ -206,6 +242,18 @@ defmodule PaperTiger.Resources.CustomerSource do
       Tokens.get(token_id)
     end
   end
+
+  # A token is single use. Stripe's named test tokens (`tok_visa` and the
+  # rest) are the exception: they can be used any number of times.
+  defp consume({:ok, _object} = attached, %{id: token_id} = token) do
+    if token_id not in PaperTiger.TestTokens.token_ids() do
+      {:ok, _token} = token |> Map.put(:used, true) |> Tokens.update()
+    end
+
+    attached
+  end
+
+  defp consume(refused, _token), do: refused
 
   defp insert(object_kind, _customer_id, _details, _params, kind) when kind not in [:any, object_kind] do
     {:error, PaperTiger.Error.invalid_request("The source provided is not a #{object_name(kind)}.", :source)}
@@ -288,7 +336,16 @@ defmodule PaperTiger.Resources.CustomerSource do
   defp filter_by_object(objects, object) when object in [nil, ""], do: objects
   defp filter_by_object(objects, object), do: Enum.filter(objects, &(&1.object == object))
 
-  defp updates_for(%{object: "card"}, params), do: Map.take(params, @card_update_fields)
+  # A form-encoded body carries the expiry as strings.
+  defp updates_for(%{object: "card"}, params) do
+    params
+    |> Map.take(@card_update_fields)
+    |> Map.new(fn
+      {field, value} when field in [:exp_month, :exp_year] -> {field, to_integer(value, value)}
+      other -> other
+    end)
+  end
+
   defp updates_for(%{object: "bank_account"}, params), do: Map.take(params, @bank_account_update_fields)
   defp updates_for(_source, params), do: Map.take(params, [:metadata])
 end

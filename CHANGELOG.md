@@ -14,9 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or raw details), list, retrieve, update, detach and verify cards and bank
   accounts, plus the `/v1/customers/:customer/cards` and
   `/v1/customers/:customer/bank_accounts` forms. The first source attached
-  becomes the customer's `default_source`. Cards and bank accounts were
-  previously reachable only at `/v1/cards` and `/v1/bank_accounts`, which are
-  not Stripe paths; those remain.
+  becomes the customer's `default_source`. A token created through
+  `POST /v1/tokens` can be attached once; `tok_visa` and the other named test
+  tokens any number of times. A bank account is verified with the
+  microdeposit amounts Stripe's test mode sends, 32 and 45. Cards and bank
+  accounts were previously reachable only at `/v1/cards` and
+  `/v1/bank_accounts`, which are not Stripe paths; those remain.
 - Subscriptions, invoices and invoice line items now carry the fields of
   Stripe's current API versions (`2025-03-31.basil` and later) alongside the
   ones they already had, so an SDK pinned to either side reads what it
@@ -34,13 +37,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Invoice line item: `object` is `line_item`, with `parent`, `pricing`,
     `taxes`, `discounts` and `subtotal`. `price`, `proration`,
     `subscription_item` and `type` remain.
+  - The upcoming and preview invoices carry the same fields.
 - `GET /v1/customers/:customer/payment_methods` and
   `GET /v1/customers/:customer/payment_methods/:payment_method`.
 - `GET /v1/balance`, computed from the account's balance transactions. Funds
   move from `pending` to `available` as PaperTiger's clock passes each
   transaction's `available_on`.
 - `POST /v1/subscriptions/:id/resume` for a subscription whose status is
-  `paused`, with the `customer.subscription.resumed` event.
+  `paused`, with the `customer.subscription.resumed` event. No invoice is
+  issued for the new period, where Stripe issues one and waits for it to be
+  paid.
 
 ### Changed
 
@@ -54,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `default_payment_method`, or seed the state with `status`.
   - With a payment method or source to charge, the invoice is paid through a
     succeeded PaymentIntent and a Charge, and the subscription is `active`.
+    A payment method or source counts only if it exists and is not attached
+    to another customer. Passing a `default_payment_method` that does not
+    exist returns 404, and one attached to another customer 400.
   - With nothing to charge, the invoice is open with a PaymentIntent in
     `requires_payment_method`, and the subscription is `incomplete`.
   - With a decline test card, the invoice is open with a failed Charge, and
@@ -69,10 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     apply, `invoice.paid`, `invoice.payment_succeeded`,
     `invoice.payment_failed`, and the PaymentIntent and Charge events.
     `customer.subscription.created` comes first and carries the final status.
-  - The `status` seeding parameter still sets the subscription's status. The
-    first invoice agrees with it: open for `incomplete`,
-    `incomplete_expired`, `past_due` and `unpaid`, otherwise paid, and marked
-    `paid_out_of_band` when there was nothing to charge.
+  - The `status` seeding parameter still sets the subscription's status.
+    Where there is an amount to collect by charging, the first invoice agrees
+    with it: open for `incomplete`, `incomplete_expired`, `past_due` and
+    `unpaid`, otherwise paid, and marked `paid_out_of_band` when there was
+    nothing to charge. A trial, an amount of 0 and `send_invoice` are decided
+    first, as above.
   - Paying that invoice later brings the rest along. Confirming the invoice's
     PaymentIntent marks the invoice paid; `POST /v1/invoices/:id/pay` marks the
     PaymentIntent succeeded and records a Charge, unless `paid_out_of_band` is
@@ -86,8 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     legacy `source`, the confirmation returns 400
     `payment_intent_unexpected_state`. It previously succeeded and created a
     charge.
-  - A `payment_method` that does not exist returns 404. It previously
-    succeeded.
+  - A `payment_method` that does not exist returns 404, as does a legacy
+    `source` that does not exist. Both previously succeeded.
+  - A `payment_method` attached to a customer other than the PaymentIntent's
+    returns 400. It previously succeeded.
   - The decline test cards (`pm_card_chargeDeclined`,
     `pm_card_chargeDeclinedInsufficientFunds` and the rest) now decline: the
     response is a 402 card error carrying the PaymentIntent, which returns to
@@ -119,12 +132,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PaperTiger compiles without warnings on Elixir 1.16 and 1.17. Loading init
   data referred to the built-in `JSON` module, which exists only from Elixir
   1.18; it now uses Jason, which is already a dependency.
-
-- A successful request to an endpoint that does not store its own response,
-  such as `POST /v1/payment_intents/:id/confirm`, no longer leaves its
+- The billing engine renews subscriptions created over HTTP. It read a
+  subscription's items from the subscription record, where such a
+  subscription has none, so every renewal failed with `no_price_or_plan`,
+  and it crashed on one whose items had been updated. It now reads the
+  items from their store and bills each item's price times its quantity.
+- `POST /v1/subscriptions/:id` with `items` no longer replaces the stored
+  subscription's items list with the raw request list.
+- An idempotent replay is now the first response exactly. Handlers saved the
+  object part way through the request, so a replayed subscription had no
+  items and none of the request's expansions. The response is now saved once,
+  from the body that was sent.
+- A successful request to an endpoint that did not save its response, such as
+  `POST /v1/payment_intents/:id/confirm`, no longer leaves its
   `Idempotency-Key` reserved. A retry under the same key previously returned
-  409 "currently being processed" for 24 hours; the first response is now
-  replayed, as it already was for create endpoints.
+  409 "currently being processed" for 24 hours.
 
 ## [1.6.2] - 2026-12-22
 

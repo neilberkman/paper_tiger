@@ -969,6 +969,8 @@ Creating a subscription issues its first invoice, and the subscription's startin
 
 So a test that wants an `active` subscription gives the customer a default payment method, passes `default_payment_method` (`"pm_card_visa"` works), or seeds the state with the PaperTiger-only `status` parameter. `payment_behavior: "error_if_incomplete"` refuses the request when the invoice cannot be paid.
 
+An `incomplete` subscription becomes `active` once its invoice is paid, either by confirming the invoice's PaymentIntent or through `POST /v1/invoices/:id/pay`. The billing engine renews it from there.
+
 ### Confirming a PaymentIntent
 
 A PaymentIntent confirms only with something to charge: a `payment_method`, `payment_method_data`, a `confirmation_token`, or a legacy `source`. Without one, `confirm` (or `confirm: true` on create) returns 400. Stripe's decline test cards decline: the response is a 402 card error, the PaymentIntent goes back to `requires_payment_method`, and a failed Charge is recorded.

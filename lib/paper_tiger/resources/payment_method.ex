@@ -184,11 +184,14 @@ defmodule PaperTiger.Resources.PaymentMethod do
     end
   end
 
+  # Anything that is not a string or an atom (a nested map from `type[x]=y`,
+  # say) is treated as absent.
   defp get_string_param(params, key) do
     case Map.get(params, key) do
       nil -> nil
       val when is_binary(val) -> val
       val when is_atom(val) -> Atom.to_string(val)
+      _other -> nil
     end
   end
 
@@ -253,6 +256,24 @@ defmodule PaperTiger.Resources.PaymentMethod do
   end
 
   ## Private Functions
+
+  @doc """
+  Fetches a payment method, loading Stripe's test payment methods
+  (`pm_card_visa` and the rest) the first time one of them is asked for.
+  """
+  @spec fetch(term()) :: {:ok, map()} | {:error, :not_found}
+  def fetch(id) when is_binary(id) do
+    with {:error, :not_found} <- PaymentMethods.get(id),
+         true <- id in PaperTiger.TestTokens.payment_method_ids() do
+      {:ok, _stats} = PaperTiger.TestTokens.load()
+      PaymentMethods.get(id)
+    else
+      {:ok, payment_method} -> {:ok, payment_method}
+      _not_found -> {:error, :not_found}
+    end
+  end
+
+  def fetch(_id), do: {:error, :not_found}
 
   @payment_method_data_fields ~w(billing_details card metadata type)a
 

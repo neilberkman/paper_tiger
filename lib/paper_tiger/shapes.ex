@@ -32,6 +32,7 @@ defmodule PaperTiger.Shapes do
   """
 
   alias PaperTiger.Store.Customers
+  alias PaperTiger.Store.SubscriptionItems
   alias PaperTiger.Store.Subscriptions
 
   @invoice_defaults %{
@@ -60,13 +61,17 @@ defmodule PaperTiger.Shapes do
     default_source: nil,
     default_tax_rates: [],
     description: nil,
+    due_date: nil,
     effective_at: nil,
     ending_balance: nil,
     footer: nil,
     from_invoice: nil,
+    hosted_invoice_url: nil,
+    invoice_pdf: nil,
     issuer: %{type: "self"},
     last_finalization_error: nil,
     latest_revision: nil,
+    livemode: false,
     next_payment_attempt: nil,
     on_behalf_of: nil,
     payment_settings: %{default_mandate: nil, payment_method_options: nil, payment_method_types: nil},
@@ -78,6 +83,7 @@ defmodule PaperTiger.Shapes do
     shipping_details: nil,
     starting_balance: 0,
     statement_descriptor: nil,
+    status_transitions: %{finalized_at: nil, marked_uncollectible_at: nil, paid_at: nil, voided_at: nil},
     test_clock: nil,
     total_discount_amounts: [],
     total_pretax_credit_amounts: [],
@@ -113,8 +119,9 @@ defmodule PaperTiger.Shapes do
 
   @line_item_defaults %{
     discount_amounts: [],
-    discountable: true,
     discounts: [],
+    livemode: false,
+    metadata: %{},
     pretax_credit_amounts: [],
     taxes: []
   }
@@ -132,6 +139,7 @@ defmodule PaperTiger.Shapes do
   def invoice(invoice) when is_map(invoice) do
     @invoice_defaults
     |> Map.merge(invoice)
+    |> put_lines_and_period()
     |> put_customer_snapshot()
     |> then(fn invoice ->
       tax = integer(invoice, :tax)
@@ -147,16 +155,39 @@ defmodule PaperTiger.Shapes do
   end
 
   @doc """
+  Completes an invoice that is computed for a response and never stored (the
+  upcoming and preview invoices), together with the lines it embeds.
+  """
+  @spec unstored_invoice(map()) :: map()
+  def unstored_invoice(invoice) when is_map(invoice) do
+    invoice
+    |> invoice()
+    |> Map.update(:lines, nil, fn
+      %{data: lines} = list when is_list(lines) -> %{list | data: Enum.map(lines, &line_item/1)}
+      other -> other
+    end)
+  end
+
+  @doc """
   Completes a subscription. Applied by the subscription store on every write.
 
-  `currency` here is only the fallback: a subscription's currency is its
-  items', which `with_items/2` sets when the items are attached.
+  `currency` is taken from the subscription's stored items. On the first
+  write there are none yet, so it falls back to a value a handler set or to
+  `usd`, and is corrected on the next write.
+
+  `discounts` lists the id of the legacy `discount` when there is one. With
+  no `discount`, entries a handler wrote there (a subscription schedule writes
+  its phase's discounts) are kept, and ids left from an earlier `discount`
+  are dropped.
   """
   @spec subscription(map()) :: map()
   def subscription(subscription) when is_map(subscription) do
-    @subscription_defaults
-    |> Map.merge(subscription)
-    |> then(&Map.put(&1, :discounts, discount_ids(List.wrap(Map.get(&1, :discount)))))
+    subscription = Map.merge(@subscription_defaults, subscription)
+
+    Map.merge(subscription, %{
+      currency: stored_items_currency(subscription) || subscription.currency || "usd",
+      discounts: subscription_discounts(subscription)
+    })
   end
 
   @doc """
@@ -209,6 +240,8 @@ defmodule PaperTiger.Shapes do
   """
   @spec line_item(map()) :: map()
   def line_item(item) when is_map(item) do
+    date = Map.get(item, :date) || Map.get(item, :created) || PaperTiger.now()
+
     @line_item_defaults
     |> Map.merge(item)
     |> Map.merge(%{
@@ -217,6 +250,9 @@ defmodule PaperTiger.Shapes do
       pricing: line_pricing(item),
       subtotal: integer(item, :amount)
     })
+    # Stripe never discounts a proration.
+    |> Map.put_new(:discountable, Map.get(item, :proration) != true)
+    |> Map.put_new(:period, %{end: date, start: date})
     |> Map.put_new(:quantity_decimal, quantity_decimal(Map.get(item, :quantity)))
   end
 
@@ -237,6 +273,19 @@ defmodule PaperTiger.Shapes do
       {:ok, subscription} -> Map.get(subscription, :metadata) || %{}
       {:error, :not_found} -> %{}
     end
+  end
+
+  # Every builder sets these three except the sparsest ones; an invoice with
+  # no period is one for the moment it was created.
+  defp put_lines_and_period(invoice) do
+    at = Map.get(invoice, :created) || PaperTiger.now()
+
+    invoice
+    |> Map.put_new(:period_start, at)
+    |> Map.put_new(:period_end, at)
+    |> Map.put_new_lazy(:lines, fn ->
+      %{data: [], has_more: false, object: "list", url: "/v1/invoices/#{Map.get(invoice, :id)}/lines"}
+    end)
   end
 
   defp put_customer_snapshot(%{customer_email: _email, customer_name: _name} = invoice), do: invoice
@@ -274,6 +323,24 @@ defmodule PaperTiger.Shapes do
   defp excluding_tax(total, _tax), do: total
 
   ## Subscription
+
+  defp subscription_discounts(%{discount: %{id: id}}) when is_binary(id), do: [id]
+
+  defp subscription_discounts(subscription) do
+    subscription
+    |> Map.get(:discounts)
+    |> List.wrap()
+    |> Enum.reject(&is_binary/1)
+  end
+
+  defp stored_items_currency(%{id: id}) when is_binary(id) do
+    :subscription
+    |> SubscriptionItems.find_by(id)
+    |> Enum.sort_by(& &1.created, :asc)
+    |> items_currency()
+  end
+
+  defp stored_items_currency(_subscription), do: nil
 
   defp put_period(item, %{current_period_end: period_end, current_period_start: period_start}) do
     Map.merge(item, %{current_period_end: period_end, current_period_start: period_start})

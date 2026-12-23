@@ -313,7 +313,7 @@ defmodule PaperTiger.Resources.Invoice do
              validate_item_collection_quantities(param_value(conn.params, :subscription_items), "subscription_items"),
            {:ok, subscription} <- Subscriptions.get(subscription_id) do
         items = load_items_for_preview(subscription_id, conn.params)
-        invoice = build_upcoming_invoice(subscription, items)
+        invoice = subscription |> build_upcoming_invoice(items) |> PaperTiger.Shapes.unstored_invoice()
         json_response(conn, 200, invoice)
       else
         {:error, :invalid_quantity, field} ->
@@ -348,7 +348,12 @@ defmodule PaperTiger.Resources.Invoice do
         existing = SubscriptionItems.find_by(:subscription, subscription_id)
         existing_resolved = Enum.map(existing, &resolve_item_for_preview/1)
         merged = merge_preview_items(subscription_id, proposed_items)
-        invoice = build_preview_invoice(subscription, merged, existing_resolved)
+
+        invoice =
+          subscription
+          |> build_preview_invoice(merged, existing_resolved)
+          |> PaperTiger.Shapes.unstored_invoice()
+
         json_response(conn, 200, invoice)
       else
         {:error, :invalid_quantity, field} ->

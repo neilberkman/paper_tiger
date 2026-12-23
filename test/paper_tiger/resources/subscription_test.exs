@@ -13,6 +13,8 @@ defmodule PaperTiger.Resources.SubscriptionTest do
 
   use PaperTiger.RouterCase, async: true, encoding: :form
 
+  alias PaperTiger.Store.Invoices
+
   setup_all do
     # PaperTiger is auto-started by the test suite, just return :ok
     :ok
@@ -1056,6 +1058,14 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       assert resumed["status"] == "active"
       assert resumed["current_period_start"] == paused["current_period_start"]
       assert resumed["current_period_end"] == paused["current_period_end"]
+    end
+
+    test "refuses a billing_cycle_anchor Stripe does not accept", %{paused: paused} do
+      conn = request(:post, "/v1/subscriptions/#{paused["id"]}/resume", %{"billing_cycle_anchor" => "tomorrow"})
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["param"] == "billing_cycle_anchor"
+      assert json_response(request(:get, "/v1/subscriptions/#{paused["id"]}", %{}))["status"] == "paused"
     end
 
     test "refuses a subscription that is not paused", %{paused: paused} do
@@ -2171,21 +2181,50 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       assert String.starts_with?(charge["balance_transaction"], "txn_")
     end
 
-    test "emits the subscription's event before the invoice and payment events", %{customer: customer, price: price} do
+    test "emits its events in order, each carrying its object as it stood", %{customer: customer, price: price} do
       make_chargeable(customer["id"])
+      capture_events(customer["id"])
+
       sub = create_test_subscription(customer["id"], price["id"])
+      events = captured_events()
 
-      types = event_types()
+      assert Enum.map(events, &elem(&1, 0)) == [
+               "subscription.created",
+               "invoice.created",
+               "invoice.finalized",
+               "payment_intent.created",
+               "charge.succeeded",
+               "payment_intent.succeeded",
+               "invoice.paid",
+               "invoice.payment_succeeded"
+             ]
 
-      for type <- ~w(customer.subscription.created invoice.created invoice.finalized invoice.paid
-                     invoice.payment_succeeded payment_intent.created payment_intent.succeeded charge.succeeded) do
-        assert type in types
-      end
+      object = fn name -> events |> List.keyfind(name, 0) |> elem(1) end
 
-      created = event_of_type("customer.subscription.created")
-      assert created["data"]["object"]["id"] == sub["id"]
-      assert created["data"]["object"]["status"] == "active"
-      assert created["data"]["object"]["latest_invoice"] == sub["latest_invoice"]
+      # The subscription's event names an invoice that already exists.
+      created = object.("subscription.created")
+      assert created.id == sub["id"]
+      assert created.status == "active"
+      assert created.latest_invoice == sub["latest_invoice"]
+
+      assert {"subscription.created", _object, {:ok, %{status: "open"}}} =
+               List.keyfind(events, "subscription.created", 0)
+
+      # The invoice is finalized open, already tied to its payment intent.
+      finalized = object.("invoice.finalized")
+      assert finalized.status == "open"
+      assert finalized.paid == false
+      assert String.starts_with?(finalized.payment_intent, "pi_")
+
+      assert object.("payment_intent.created").status == "requires_confirmation"
+
+      succeeded = object.("payment_intent.succeeded")
+      assert succeeded.status == "succeeded"
+      assert succeeded.latest_charge == object.("charge.succeeded").id
+
+      paid = object.("invoice.paid")
+      assert paid.status == "paid"
+      assert paid.charge == succeeded.latest_charge
     end
 
     test "stays open, and the subscription incomplete, when there is nothing to charge", %{
@@ -2287,6 +2326,66 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       assert invoice["collection_method"] == "send_invoice"
       assert invoice["payment_intent"] == nil
       assert invoice["due_date"] - invoice["created"] == 14 * 86_400
+    end
+
+    test "is not charged to a payment method that does not exist or is someone else's", %{
+      customer: customer,
+      price: price
+    } do
+      missing =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "default_payment_method" => "pm_missing",
+          "items" => [%{"price" => price["id"]}]
+        })
+
+      assert missing.status == 404
+      assert json_response(missing)["error"]["param"] == "default_payment_method"
+
+      other = json_response(request(:post, "/v1/customers", %{"email" => "someone-else@example.com"}))
+      theirs = create_attached_payment_method(other["id"])
+
+      foreign =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "default_payment_method" => theirs["id"],
+          "items" => [%{"price" => price["id"]}]
+        })
+
+      assert foreign.status == 400
+      assert json_response(foreign)["error"]["message"] =~ "must be attached to the customer"
+
+      assert json_response(request(:get, "/v1/subscriptions", %{"status" => "all"}))["data"] == []
+      assert json_response(request(:get, "/v1/charges", %{}))["data"] == []
+    end
+
+    test "is left open when the customer's stored default points at nothing", %{customer: customer, price: price} do
+      conn =
+        request(:post, "/v1/customers/#{customer["id"]}", %{
+          "invoice_settings" => %{"default_payment_method" => "pm_gone"}
+        })
+
+      assert conn.status == 200
+
+      sub = create_test_subscription(customer["id"], price["id"])
+
+      assert sub["status"] == "incomplete"
+      assert json_response(request(:get, "/v1/charges", %{}))["data"] == []
+    end
+
+    test "is replayed whole under an idempotency key", %{customer: customer, price: price} do
+      make_chargeable(customer["id"])
+      params = %{"customer" => customer["id"], "items" => [%{"price" => price["id"], "quantity" => "1"}]}
+      headers = [{"idempotency-key", "one-subscription"}]
+
+      first = request(:post, "/v1/subscriptions", params, headers)
+      second = request(:post, "/v1/subscriptions", params, headers)
+
+      assert first.status == 200
+      assert Plug.Conn.get_resp_header(second, "x-idempotency-cached") == ["true"]
+      assert json_response(second) == json_response(first)
+      assert length(json_response(second)["items"]["data"]) == 1
+      assert length(json_response(request(:get, "/v1/subscriptions", %{}))["data"]) == 1
     end
 
     test "is paid for 0 with no payment when the price is free", %{customer: customer, product: product} do
@@ -2456,6 +2555,46 @@ defmodule PaperTiger.Resources.SubscriptionTest do
 
       assert conn.status == 200
       assert json_response(request(:get, "/v1/subscriptions/#{subscription["id"]}", %{}))["status"] == "incomplete"
+    end
+  end
+
+  # Records, in emission order, the billing events for one customer's objects.
+  # A handler attached with `:telemetry` is global, so events from tests running
+  # at the same time arrive too and are filtered out by customer.
+  defp capture_events(customer_id) do
+    handler_id = "first-invoice-events-#{System.unique_integer([:positive])}"
+
+    events =
+      for {resource, names} <- [
+            subscription: [:created],
+            invoice: [:created, :finalized, :paid, :payment_succeeded, :payment_failed],
+            payment_intent: [:created, :succeeded, :payment_failed],
+            charge: [:succeeded, :failed]
+          ],
+          name <- names,
+          do: [:paper_tiger, resource, name]
+
+    :ok = :telemetry.attach_many(handler_id, events, &__MODULE__.forward_event/4, {self(), customer_id})
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+  end
+
+  @doc false
+  def forward_event([:paper_tiger, resource, name], _measurements, %{object: object}, {test_pid, customer_id}) do
+    if Map.get(object, :customer) == customer_id do
+      # What a webhook consumer would find if it fetched the invoice the
+      # subscription's event names, at the moment of that event.
+      invoice_then =
+        if resource == :subscription, do: Invoices.get(object.latest_invoice)
+
+      send(test_pid, {:billing_event, "#{resource}.#{name}", object, invoice_then})
+    end
+  end
+
+  defp captured_events(events \\ []) do
+    receive do
+      {:billing_event, name, object, invoice_then} -> captured_events([{name, object, invoice_then} | events])
+    after
+      0 -> Enum.reverse(events)
     end
   end
 

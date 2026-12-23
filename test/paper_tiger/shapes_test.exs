@@ -6,6 +6,8 @@ defmodule PaperTiger.ShapesTest do
 
   use PaperTiger.RouterCase, async: true, encoding: :form
 
+  alias PaperTiger.Store.Subscriptions
+
   setup :checkout_paper_tiger
 
   setup do
@@ -252,6 +254,145 @@ defmodule PaperTiger.ShapesTest do
                "subscription_item_details" => nil,
                "type" => "invoice_item_details"
              }
+    end
+  end
+
+  describe "an upcoming invoice" do
+    test "carries the same fields, though it is never stored", %{price: price, subscription: subscription} do
+      conn = request(:get, "/v1/invoices/upcoming", %{"subscription" => subscription["id"]})
+
+      assert conn.status == 200
+      upcoming = json_response(conn)
+      assert upcoming["parent"]["subscription_details"]["subscription"] == subscription["id"]
+      assert upcoming["issuer"] == %{"type" => "self"}
+      assert upcoming["discounts"] == []
+
+      assert [line] = upcoming["lines"]["data"]
+      assert line["object"] == "line_item"
+      assert line["subtotal"] == line["amount"]
+      assert line["pricing"]["price_details"]["price"] == price["id"]
+      assert Map.has_key?(line["period"], "start")
+    end
+  end
+
+  describe "a proration line" do
+    test "is not discountable", %{price: price, subscription: subscription} do
+      conn =
+        request(:post, "/v1/subscriptions/#{subscription["id"]}", %{
+          "items" => [%{"id" => hd(subscription["items"]["data"])["id"], "price" => price["id"], "quantity" => "5"}],
+          "proration_behavior" => "always_invoice"
+        })
+
+      assert conn.status == 200
+      invoice = json_response(request(:get, "/v1/invoices/#{json_response(conn)["latest_invoice"]}"))
+
+      assert invoice["lines"]["data"] != []
+
+      for line <- invoice["lines"]["data"] do
+        assert line["proration"] == true
+        assert line["discountable"] == false
+      end
+    end
+  end
+
+  describe "what the stores hold" do
+    test "a subscription's currency is its items', not the fallback", %{subscription: subscription} do
+      assert {:ok, stored} = Subscriptions.get(subscription["id"])
+      assert stored.currency == "eur"
+    end
+  end
+
+  describe "PaperTiger.Shapes.subscription/1" do
+    alias PaperTiger.Shapes
+
+    test "lists the legacy discount's id" do
+      shaped = Shapes.subscription(%{discount: %{id: "di_1"}, id: "sub_unstored"})
+
+      assert shaped.discounts == ["di_1"]
+    end
+
+    test "keeps discounts a handler wrote when there is no legacy discount" do
+      phase_discounts = [%{coupon: "SPRING"}]
+      shaped = Shapes.subscription(%{discount: nil, discounts: phase_discounts, id: "sub_unstored"})
+
+      assert shaped.discounts == phase_discounts
+      assert Shapes.subscription(shaped).discounts == phase_discounts
+    end
+
+    test "drops an id left behind once the legacy discount is gone" do
+      shaped = Shapes.subscription(%{discount: %{id: "di_1"}, id: "sub_unstored"})
+
+      assert Shapes.subscription(%{shaped | discount: nil}).discounts == []
+    end
+  end
+
+  describe "every field the spec marks always present" do
+    alias PaperTiger.Shapes
+
+    # The `required` lists of the 2026-12-16.endive OpenAPI spec.
+    @invoice_fields ~w(amount_due amount_overpaid amount_paid amount_paid_off_stripe amount_remaining amount_shipping
+                       attempt_count attempted auto_advance automatic_tax collection_method created currency customer
+                       default_tax_rates discounts id issuer lines livemode object payment_settings period_end
+                       period_start post_payment_credit_notes_amount pre_payment_credit_notes_amount starting_balance
+                       status_transitions subtotal total)
+    @line_item_fields ~w(amount currency discountable discounts id livemode metadata object period subtotal)
+    @subscription_fields ~w(automatic_tax billing_cycle_anchor billing_mode billing_schedules cancel_at_period_end
+                            collection_method created currency customer discounts id invoice_settings items livemode
+                            metadata object start_date status)
+    @subscription_item_fields ~w(created current_period_end current_period_start discounts id metadata object price
+                                 subscription)
+
+    test "is on a subscription and its items", %{subscription: subscription} do
+      assert @subscription_fields -- Map.keys(subscription) == []
+      assert @subscription_item_fields -- Map.keys(hd(subscription["items"]["data"])) == []
+    end
+
+    test "is on an invoice and its lines, however the invoice came about", %{
+      customer: customer,
+      subscription: subscription
+    } do
+      first = json_response(request(:get, "/v1/invoices/#{subscription["latest_invoice"]}"))
+
+      standalone =
+        request(:post, "/v1/invoices", %{"customer" => customer["id"]})
+        |> json_response()
+        |> then(&request(:post, "/v1/invoices/#{&1["id"]}/finalize", %{}))
+        |> json_response()
+
+      upcoming = json_response(request(:get, "/v1/invoices/upcoming", %{"subscription" => subscription["id"]}))
+
+      for invoice <- [first, standalone, upcoming] do
+        assert @invoice_fields -- Map.keys(invoice) == []
+
+        for line <- invoice["lines"]["data"] do
+          assert @line_item_fields -- Map.keys(line) == []
+        end
+      end
+    end
+
+    test "is on the sparsest invoice and line a builder can write" do
+      # What every builder sets itself: the shape does not invent an amount, a
+      # time, a currency or a customer.
+      invoice =
+        Shapes.invoice(%{
+          amount_due: 0,
+          amount_paid: 0,
+          amount_remaining: 0,
+          created: 1_800_000_000,
+          currency: "usd",
+          customer: nil,
+          id: "in_sparse",
+          object: "invoice",
+          subtotal: 0,
+          total: 0
+        })
+
+      line = Shapes.line_item(%{amount: 100, currency: "usd", id: "ii_sparse"})
+
+      assert Enum.map(@invoice_fields, &String.to_atom/1) -- Map.keys(invoice) == []
+      assert Enum.map(@line_item_fields, &String.to_atom/1) -- Map.keys(line) == []
+      assert invoice.period_start == 1_800_000_000
+      assert invoice.lines.data == []
     end
   end
 
