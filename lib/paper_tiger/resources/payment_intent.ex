@@ -259,6 +259,9 @@ defmodule PaperTiger.Resources.PaymentIntent do
 
     :telemetry.execute(event, %{}, %{object: final})
 
+    # A PaymentIntent that belongs to an open invoice pays it.
+    PaperTiger.InvoicePayment.payment_intent_succeeded(final)
+
     final
   end
 
@@ -459,7 +462,7 @@ defmodule PaperTiger.Resources.PaymentIntent do
           {:ok, Map.put(payment_intent, :payment_method, payment_method.id), payment_method}
         end
 
-      present?(payment_intent.payment_method) ->
+      present?(Map.get(payment_intent, :payment_method)) ->
         with {:ok, payment_method} <- fetch_payment_method(payment_intent.payment_method) do
           {:ok, payment_intent, payment_method}
         end

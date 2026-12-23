@@ -73,6 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     first invoice agrees with it: open for `incomplete`,
     `incomplete_expired`, `past_due` and `unpaid`, otherwise paid, and marked
     `paid_out_of_band` when there was nothing to charge.
+  - Paying that invoice later brings the rest along. Confirming the invoice's
+    PaymentIntent marks the invoice paid; `POST /v1/invoices/:id/pay` marks the
+    PaymentIntent succeeded and records a Charge, unless `paid_out_of_band` is
+    set. Either way a subscription that was `incomplete`, `past_due` or
+    `unpaid` becomes `active`, with a `customer.subscription.updated` event.
 - Confirming a PaymentIntent now needs something to charge, as it does on
   Stripe. This applies to `POST /v1/payment_intents/:id/confirm` and to
   `confirm=true` on create. **Suites that confirmed a PaymentIntent with no

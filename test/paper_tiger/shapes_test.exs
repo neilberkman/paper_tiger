@@ -225,23 +225,33 @@ defmodule PaperTiger.ShapesTest do
     end
 
     test "names its invoice item under parent when it does not come from a subscription", %{customer: customer} do
+      invoice = json_response(request(:post, "/v1/invoices", %{"customer" => customer["id"]}))
+
       item =
-        request(:post, "/v1/invoiceitems", %{"amount" => "700", "currency" => "eur", "customer" => customer["id"]})
+        request(:post, "/v1/invoiceitems", %{
+          "amount" => "700",
+          "currency" => "eur",
+          "customer" => customer["id"],
+          "invoice" => invoice["id"]
+        })
         |> json_response()
 
-      invoice =
-        request(:post, "/v1/invoices", %{"customer" => customer["id"], "pending_invoice_items_behavior" => "include"})
-        |> json_response()
+      assert [line] = json_response(request(:get, "/v1/invoices/#{invoice["id"]}/lines"))["data"]
 
-      lines = json_response(request(:get, "/v1/invoices/#{invoice["id"]}/lines"))["data"]
+      assert line["id"] == item["id"]
+      assert line["object"] == "line_item"
+      assert line["subtotal"] == 700
 
-      for line <- lines do
-        assert line["object"] == "line_item"
-        assert line["parent"]["type"] == "invoice_item_details"
-        assert line["parent"]["invoice_item_details"]["invoice_item"] == line["id"]
-      end
-
-      assert lines == [] or item["id"] in Enum.map(lines, & &1["id"])
+      assert line["parent"] == %{
+               "invoice_item_details" => %{
+                 "invoice_item" => item["id"],
+                 "proration" => false,
+                 "proration_details" => %{"credited_items" => nil},
+                 "subscription" => nil
+               },
+               "subscription_item_details" => nil,
+               "type" => "invoice_item_details"
+             }
     end
   end
 

@@ -405,6 +405,10 @@ defmodule PaperTiger.Resources.Invoice do
          :ok <- check_payment_chaos(invoice.customer) do
       paid = mark_invoice_paid(invoice)
       {:ok, paid} = Invoices.update(paid)
+
+      # Settles the invoice's PaymentIntent and moves an incomplete
+      # subscription to active.
+      paid = PaperTiger.InvoicePayment.invoice_paid(paid, paid_out_of_band: paid_out_of_band?(conn.params))
       paid_with_lines = load_invoice_lines(paid)
       :telemetry.execute([:paper_tiger, :invoice, :paid], %{}, %{object: paid_with_lines})
       :telemetry.execute([:paper_tiger, :invoice, :payment_succeeded], %{}, %{object: paid_with_lines})
@@ -426,6 +430,8 @@ defmodule PaperTiger.Resources.Invoice do
         error_response(conn, PaperTiger.Error.card_declined(code: to_string(decline_code)))
     end
   end
+
+  defp paid_out_of_band?(params), do: to_boolean(Map.get(params, :paid_out_of_band))
 
   defp check_payment_chaos(customer_id) do
     case ChaosCoordinator.should_payment_fail?(customer_id) do
