@@ -117,6 +117,20 @@ defmodule PaperTiger.Idempotency do
   end
 
   @doc """
+  Stores a response for a key that `check/2` reserved and that still has none.
+  A key whose handler already stored its response keeps that one.
+  """
+  @spec store_reserved(String.t(), map(), binary() | nil) :: :ok
+  def store_reserved(idempotency_key, response, request_fingerprint \\ nil) when is_binary(idempotency_key) do
+    key = {PaperTiger.Connect.storage_namespace(), idempotency_key}
+
+    case :ets.lookup(@table, key) do
+      [{^key, {:in_progress, _fingerprint}, _expires_at}] -> store(idempotency_key, response, request_fingerprint)
+      _stored_or_expired -> :ok
+    end
+  end
+
+  @doc """
   Releases a key that `check/2` reserved, when the request it was reserved for
   produced no response worth replaying. A key whose response has been stored
   is left alone.
