@@ -432,9 +432,12 @@ defmodule MyApp.SubscriptionTest do
     # Enable webhook collection for this test
     enable_webhook_collection()
 
-    # Create subscription - this triggers the webhook
+    # Create subscription - this triggers the webhook. The payment method lets
+    # its first invoice be paid, so it starts active (see "Subscriptions and
+    # their first invoice" below).
     {:ok, subscription} = Stripe.Subscription.create(%{
       customer: customer_id,
+      default_payment_method: "pm_card_visa",
       items: [%{price: price_id}]
     })
 
@@ -944,13 +947,35 @@ PaperTiger provides comprehensive coverage of core Stripe resources with full CR
 
 **Payments**: PaymentMethods, PaymentIntents, SetupIntents, Charges, Refunds
 
-**Payment Sources**: Cards, BankAccounts, Sources, Tokens
+**Payment Sources**: Cards, BankAccounts, Sources, Tokens, including a customer's sources at `/v1/customers/:customer/sources`
 
-**Platform & Connect**: Accounts, AccountLinks, Transfers, TransferReversals, ApplicationFees, ApplicationFeeRefunds, Payouts, BalanceTransactions, Disputes
+**Platform & Connect**: Accounts, AccountLinks, Transfers, TransferReversals, ApplicationFees, ApplicationFeeRefunds, Payouts, Balance, BalanceTransactions, Disputes
 
 **Checkout & Events**: CheckoutSessions, WebhookEndpoints, Events, Reviews, Topups
 
 > **Note**: PaperTiger implements Stripe API v1 resources. Some v2-only resources (e.g., v2 billing features) are not yet supported. Check the [issues page](https://github.com/neilberkman/paper_tiger/issues) for planned additions or open a feature request.
+
+### Subscriptions and their first invoice
+
+Creating a subscription issues its first invoice, and the subscription's starting status follows from whether that invoice could be paid:
+
+| The customer or subscription has | Invoice | Subscription |
+| --- | --- | --- |
+| A payment method or source to charge | paid, with a PaymentIntent and a Charge | `active` |
+| Nothing to charge | open, PaymentIntent in `requires_payment_method` | `incomplete` |
+| A decline test card (`pm_card_chargeDeclined`, ...) | open, with a failed Charge | `incomplete` |
+| A trial, or nothing owed | paid for 0, no PaymentIntent | `trialing` / `active` |
+| `collection_method: "send_invoice"` | open, with a `due_date` | `active` |
+
+So a test that wants an `active` subscription gives the customer a default payment method, passes `default_payment_method` (`"pm_card_visa"` works), or seeds the state with the PaperTiger-only `status` parameter. `payment_behavior: "error_if_incomplete"` refuses the request when the invoice cannot be paid.
+
+### Confirming a PaymentIntent
+
+A PaymentIntent confirms only with something to charge: a `payment_method`, `payment_method_data`, a `confirmation_token`, or a legacy `source`. Without one, `confirm` (or `confirm: true` on create) returns 400. Stripe's decline test cards decline: the response is a 402 card error, the PaymentIntent goes back to `requires_payment_method`, and a failed Charge is recorded.
+
+### API versions
+
+PaperTiger does not serve one Stripe API version. Where a release moved a field, objects carry it in both places, so an SDK pinned to either side of the change reads what it expects. A subscription's billing period is at the top level and on each item; an invoice names its subscription as `subscription` and under `parent`; an invoice line carries `price` and `pricing`. `PaperTiger.Shapes` has the full list.
 
 ### Connect Semantics
 
