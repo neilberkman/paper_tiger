@@ -2,7 +2,7 @@ defmodule PaperTiger.MixProject do
   @moduledoc false
   use Mix.Project
 
-  @version "1.6.2"
+  @version "1.7.0"
   @url "https://github.com/neilberkman/paper_tiger"
   @maintainers ["Neil Berkman"]
 
