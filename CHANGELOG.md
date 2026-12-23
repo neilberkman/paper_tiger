@@ -27,6 +27,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Creating a subscription now issues its first invoice, as Stripe does, and
+  the subscription's starting status follows from whether that invoice could
+  be paid. An invoice was previously created only for
+  `payment_behavior: default_incomplete`, and every other subscription started
+  `active` with `latest_invoice: nil`. **Suites that create a subscription for
+  a customer with no payment method and expect `active` will now see
+  `incomplete`**; give the customer a default payment method, pass
+  `default_payment_method`, or seed the state with `status`.
+  - With a payment method or source to charge, the invoice is paid through a
+    succeeded PaymentIntent and a Charge, and the subscription is `active`.
+  - With nothing to charge, the invoice is open with a PaymentIntent in
+    `requires_payment_method`, and the subscription is `incomplete`.
+  - With a decline test card, the invoice is open with a failed Charge, and
+    the subscription is `incomplete`.
+  - In a trial, or when nothing is owed, the invoice is paid for 0 with no
+    PaymentIntent.
+  - With `collection_method: send_invoice`, the invoice is open with a
+    `due_date` and the subscription is `active`. `collection_method` and
+    `days_until_due` were previously ignored on create.
+  - `payment_behavior: error_if_incomplete` refuses the request, and creates
+    nothing, when the first invoice cannot be paid.
+  - New events on create: `invoice.created`, `invoice.finalized`, and, as they
+    apply, `invoice.paid`, `invoice.payment_succeeded`,
+    `invoice.payment_failed`, and the PaymentIntent and Charge events.
+    `customer.subscription.created` comes first and carries the final status.
+  - The `status` seeding parameter still sets the subscription's status. The
+    first invoice agrees with it: open for `incomplete`,
+    `incomplete_expired`, `past_due` and `unpaid`, otherwise paid, and marked
+    `paid_out_of_band` when there was nothing to charge.
 - Confirming a PaymentIntent now needs something to charge, as it does on
   Stripe. This applies to `POST /v1/payment_intents/:id/confirm` and to
   `confirm=true` on create. **Suites that confirmed a PaymentIntent with no

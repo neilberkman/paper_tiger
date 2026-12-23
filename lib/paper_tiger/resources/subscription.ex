@@ -43,11 +43,11 @@ defmodule PaperTiger.Resources.Subscription do
   alias PaperTiger.Discounts
   alias PaperTiger.Proration
   alias PaperTiger.Resources.Price
+  alias PaperTiger.Resources.Subscription.FirstInvoice
   alias PaperTiger.Search
   alias PaperTiger.Store.Customers
   alias PaperTiger.Store.InvoiceItems
   alias PaperTiger.Store.Invoices
-  alias PaperTiger.Store.PaymentIntents
   alias PaperTiger.Store.Prices
   alias PaperTiger.Store.SubscriptionItems
   alias PaperTiger.Store.Subscriptions
@@ -91,13 +91,27 @@ defmodule PaperTiger.Resources.Subscription do
          {items, inline_prices} = insert_inline_prices(items),
          params = Map.put(conn.params, :items, items),
          {:ok, subscription} <- Subscriptions.insert(subscription),
-         :ok <- create_subscription_items(subscription.id, items) do
+         :ok <- create_subscription_items(subscription.id, items),
+         first_invoice =
+           FirstInvoice.plan(subscription, params, effective_payment_credential(subscription), Map.get(params, :status)),
+         :ok <-
+           first_invoice
+           |> FirstInvoice.refusal(params)
+           |> discard_subscription_on_error(subscription, inline_prices) do
       emit_inline_prices_created(inline_prices)
-      subscription = maybe_create_initial_invoice(subscription, params, items)
+
+      {:ok, subscription} =
+        subscription
+        |> Map.merge(%{latest_invoice: first_invoice.invoice.id, status: first_invoice.subscription_status})
+        |> Subscriptions.update()
+
       maybe_store_idempotency(conn, subscription)
 
+      # Planned before this event and issued after it, so the event carries the
+      # subscription's final status and comes ahead of the invoice's own events.
       subscription_with_items = load_subscription_items(subscription)
       :telemetry.execute([:paper_tiger, :subscription, :created], %{}, %{object: subscription_with_items})
+      FirstInvoice.issue(first_invoice)
 
       subscription_with_items
       |> maybe_expand(conn.params)
@@ -461,12 +475,12 @@ defmodule PaperTiger.Resources.Subscription do
       cancel_at: nil,
       cancel_at_period_end: false,
       canceled_at: nil,
-      collection_method: "charge_automatically",
+      collection_method: Map.get(params, :collection_method) || "charge_automatically",
       created: now,
       current_period_end: current_period_end,
       current_period_start: current_period_start,
       customer: Map.get(params, :customer),
-      days_until_due: nil,
+      days_until_due: get_optional_integer(params, :days_until_due),
       default_payment_method: Map.get(params, :default_payment_method),
       default_source: Map.get(params, :default_source),
       discount: Discounts.build_from_params(params),
@@ -615,6 +629,20 @@ defmodule PaperTiger.Resources.Subscription do
   end
 
   defp discard_inline_prices_on_error(prepared, _inline_prices), do: prepared
+
+  # `payment_behavior: error_if_incomplete` refuses the request once the
+  # subscription and its items are already stored, so they are removed again.
+  defp discard_subscription_on_error({:error, _error} = refused, subscription, inline_prices) do
+    :subscription
+    |> SubscriptionItems.find_by(subscription.id)
+    |> Enum.each(&SubscriptionItems.delete(&1.id))
+
+    :ok = Subscriptions.delete(subscription.id)
+    Enum.each(inline_prices, &Price.discard_inline/1)
+    refused
+  end
+
+  defp discard_subscription_on_error(:ok, _subscription, _inline_prices), do: :ok
 
   # Stripe accepts both price IDs and plan IDs
   defp validate_price_or_plan_exists(id) do
@@ -1049,9 +1077,6 @@ defmodule PaperTiger.Resources.Subscription do
 
   defp valid_payment_credential?({_type, id}), do: is_binary(id) and id != ""
 
-  defp payment_credential_id({type, id}, type), do: id
-  defp payment_credential_id(_credential, _type), do: nil
-
   # Only emit telemetry when something actually changed, matching Stripe's
   # behavior. Without this, no-op metadata updates create an infinite
   # webhook delivery cascade.
@@ -1086,169 +1111,6 @@ defmodule PaperTiger.Resources.Subscription do
       else
         Map.update(acc, to_string(price_id), quantity, &(&1 + quantity))
       end
-    end)
-  end
-
-  # When payment_behavior is "default_incomplete", Stripe creates an initial
-  # invoice with a payment intent. This mirrors that behavior so expansion of
-  # latest_invoice.payment_intent works.
-  defp maybe_create_initial_invoice(subscription, params, items) do
-    payment_behavior = Map.get(params, :payment_behavior)
-
-    # Only create PI/invoice for default_incomplete + non-trialing subscriptions
-    # Trialing subs have no immediate charge, so no PI needed
-    if payment_behavior == "default_incomplete" and subscription.status != "trialing" do
-      now = PaperTiger.now()
-      subtotal = calculate_items_total(items)
-      payment_credential = effective_payment_credential(subscription)
-      automatic_tax = AutomaticTax.automatic_tax(params, :invoice)
-
-      # If payment method provided, auto-confirm; otherwise requires_payment_method
-      {pi_status, inv_status, sub_status, paid, amt_paid, amt_remaining} =
-        if payment_credential do
-          {"succeeded", "paid", "active", true, :paid_total, 0}
-        else
-          {"requires_payment_method", "open", "incomplete", false, 0, :remaining_total}
-        end
-
-      # Create invoice with payment_intent reference
-      invoice_id = generate_id("in")
-      line_items = build_initial_invoice_line_items(subscription, invoice_id)
-      currency = Proration.invoice_currency(line_items)
-      {line_items, totals} = AutomaticTax.apply_to_line_items(line_items, params, :invoice)
-      discount_amount = Discounts.amount(subscription.discount, subtotal, currency)
-      total_before_discount = if(AutomaticTax.enabled?(params), do: totals.total, else: subtotal)
-      total = max(total_before_discount - discount_amount, 0)
-      amount_paid = if(amt_paid == :paid_total, do: total, else: amt_paid)
-      amount_remaining = if(amt_remaining == :remaining_total, do: total, else: amt_remaining)
-
-      pi_id = generate_id("pi")
-      client_secret = pi_id <> "_secret_" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
-
-      pi = %{
-        amount: total,
-        amount_capturable: 0,
-        amount_received: amount_paid,
-        canceled_at: nil,
-        cancellation_reason: nil,
-        capture_method: "automatic",
-        client_secret: client_secret,
-        confirmation_method: "automatic",
-        created: now,
-        currency: currency,
-        customer: subscription.customer,
-        id: pi_id,
-        invoice: invoice_id,
-        last_payment_error: nil,
-        livemode: false,
-        metadata: %{},
-        next_action: nil,
-        object: "payment_intent",
-        payment_method: payment_credential_id(payment_credential, :payment_method),
-        source: payment_credential_id(payment_credential, :source),
-        status: pi_status
-      }
-
-      {:ok, _} = PaymentIntents.insert(pi)
-
-      invoice = %{
-        amount_due: total,
-        amount_paid: amount_paid,
-        amount_remaining: amount_remaining,
-        automatic_tax: automatic_tax,
-        created: now,
-        currency: currency,
-        customer: subscription.customer,
-        id: invoice_id,
-        lines: %{data: [], has_more: false, object: "list", url: "/v1/invoices/#{invoice_id}/lines"},
-        livemode: false,
-        metadata: %{},
-        number: generate_id("inv"),
-        object: "invoice",
-        paid: paid,
-        payment_intent: pi_id,
-        period_end: now + 30 * 86_400,
-        period_start: now,
-        status: inv_status,
-        status_transitions: %{
-          finalized_at: now,
-          marked_uncollectible_at: nil,
-          paid_at: if(paid, do: now),
-          voided_at: nil
-        },
-        subscription: subscription.id,
-        subtotal: subtotal,
-        tax: totals.amount_tax,
-        total: total,
-        total_details: Map.put(totals.total_details, :amount_discount, discount_amount),
-        total_discount_amounts: discount_amounts(subscription.discount, discount_amount)
-      }
-
-      Enum.each(line_items, &InvoiceItems.insert/1)
-      {:ok, _} = Invoices.insert(invoice)
-
-      # Update subscription with latest_invoice and final status
-      updated = Map.merge(subscription, %{latest_invoice: invoice_id, status: sub_status})
-      {:ok, _} = Subscriptions.update(updated)
-      updated
-    else
-      subscription
-    end
-  end
-
-  defp calculate_items_total(items) when is_list(items) do
-    Enum.reduce(items, 0, fn item, acc ->
-      price_id = get_item_field(item, :price)
-      quantity = item |> get_item_field(:quantity, 1) |> to_integer()
-
-      case Prices.get_or_plan(to_string(price_id)) do
-        {:ok, price} -> acc + (price.unit_amount || 0) * quantity
-        _ -> acc
-      end
-    end)
-  end
-
-  defp calculate_items_total(_), do: 0
-
-  defp discount_amounts(_discount, 0), do: []
-
-  defp discount_amounts(discount, amount) when is_map(discount) do
-    [%{amount: amount, discount: discount.id}]
-  end
-
-  defp discount_amounts(_discount, _amount), do: []
-
-  defp build_initial_invoice_line_items(subscription, invoice_id) do
-    now = PaperTiger.now()
-
-    SubscriptionItems.find_by(:subscription, subscription.id)
-    |> Enum.sort_by(& &1.created, :asc)
-    |> Enum.map(fn item ->
-      price = item[:price] || %{}
-      unit_amount = price[:unit_amount] || 0
-      quantity = item[:quantity] || 1
-      amount = unit_amount * quantity
-
-      %{
-        amount: amount,
-        currency: price[:currency] || "usd",
-        customer: subscription.customer,
-        date: now,
-        description: price[:nickname] || "Subscription",
-        id: generate_id("ii"),
-        invoice: invoice_id,
-        livemode: false,
-        metadata: %{},
-        object: "invoiceitem",
-        period: %{end: subscription.current_period_end, start: subscription.current_period_start},
-        price: price,
-        proration: false,
-        quantity: quantity,
-        subscription: subscription.id,
-        subscription_item: item.id,
-        type: "invoiceitem",
-        unit_amount_excluding_tax: unit_amount
-      }
     end)
   end
 

@@ -31,6 +31,21 @@ defmodule PaperTiger.Resources.SubscriptionTest do
     json_response(conn)
   end
 
+  # Gives the customer a default payment method. A subscription created for a
+  # customer with nothing to charge starts incomplete, with its first invoice
+  # open; with a payment method the invoice is paid and it starts active.
+  defp make_chargeable(customer_id) do
+    payment_method = create_attached_payment_method(customer_id)
+
+    conn =
+      request(:post, "/v1/customers/#{customer_id}", %{
+        "invoice_settings" => %{"default_payment_method" => payment_method["id"]}
+      })
+
+    assert conn.status == 200
+    customer_id
+  end
+
   defp create_attached_payment_method(customer_id) do
     create_conn =
       request(:post, "/v1/payment_methods", %{
@@ -116,6 +131,7 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       customer_conn = request(:post, "/v1/customers", %{"email" => "john@example.com"})
       customer = json_response(customer_conn)
       customer_id = customer["id"]
+      make_chargeable(customer_id)
 
       # Create product
       product_conn = request(:post, "/v1/products", %{"name" => "Premium Plan"})
@@ -383,6 +399,7 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       customer_conn = request(:post, "/v1/customers", %{"email" => "john@example.com"})
       customer = json_response(customer_conn)
       customer_id = customer["id"]
+      make_chargeable(customer_id)
 
       product_conn = request(:post, "/v1/products", %{"name" => "Premium Plan"})
       product = json_response(product_conn)
@@ -506,6 +523,7 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       customer_conn = request(:post, "/v1/customers", %{"email" => "john@example.com"})
       customer = json_response(customer_conn)
       customer_id = customer["id"]
+      make_chargeable(customer_id)
 
       product_conn = request(:post, "/v1/products", %{"name" => "Premium Plan"})
       product = json_response(product_conn)
@@ -867,6 +885,7 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       customer_conn = request(:post, "/v1/customers", %{"email" => "john@example.com"})
       customer = json_response(customer_conn)
       customer_id = customer["id"]
+      make_chargeable(customer_id)
 
       product_conn = request(:post, "/v1/products", %{"name" => "Premium Plan"})
       product = json_response(product_conn)
@@ -1059,6 +1078,7 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       customer_conn = request(:post, "/v1/customers", %{"email" => "john@example.com"})
       customer = json_response(customer_conn)
       customer_id = customer["id"]
+      make_chargeable(customer_id)
 
       product_conn = request(:post, "/v1/products", %{"name" => "Plan"})
       product = json_response(product_conn)
@@ -1382,6 +1402,7 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       assert customer_conn.status == 200
       customer = json_response(customer_conn)
       customer_id = customer["id"]
+      make_chargeable(customer_id)
 
       # Create two products and prices
       product1_conn = request(:post, "/v1/products", %{"name" => "Plan A"})
@@ -1720,8 +1741,8 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       assert update_conn.status == 200
       updated = json_response(update_conn)
 
-      # latest_invoice should be nil since no proration
-      assert is_nil(updated["latest_invoice"])
+      # No proration, so the latest invoice is still the one issued at creation.
+      assert updated["latest_invoice"] == sub["latest_invoice"]
     end
 
     test "does not create proration invoice when no billable items changed", %{
@@ -1735,12 +1756,12 @@ defmodule PaperTiger.Resources.SubscriptionTest do
 
       assert update_conn.status == 200
       updated = json_response(update_conn)
-      assert is_nil(updated["latest_invoice"])
+      assert updated["latest_invoice"] == sub["latest_invoice"]
 
       list_conn = request(:get, "/v1/invoices", %{"subscription" => sub["id"]})
       assert list_conn.status == 200
       list = json_response(list_conn)
-      assert list["data"] == []
+      assert Enum.map(list["data"], & &1["id"]) == [sub["latest_invoice"]]
     end
 
     test "auto-pays proration invoice when subscription has default_payment_method", %{
@@ -2076,7 +2097,7 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       assert is_nil(payment_intent["payment_method"])
     end
 
-    test "skips PI creation for trialing subscriptions", %{customer: customer, price: price} do
+    test "a trialing subscription gets a paid invoice for 0 and no payment intent", %{customer: customer, price: price} do
       sub_conn =
         request(:post, "/v1/subscriptions", %{
           "customer" => customer["id"],
@@ -2089,22 +2110,241 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       sub = json_response(sub_conn)
 
       assert sub["status"] == "trialing"
-      assert is_nil(sub["latest_invoice"])
+
+      invoice = json_response(request(:get, "/v1/invoices/#{sub["latest_invoice"]}", %{}))
+      assert invoice["status"] == "paid"
+      assert invoice["amount_due"] == 0
+      assert invoice["total"] == 0
+      assert invoice["payment_intent"] == nil
+      assert invoice["billing_reason"] == "subscription_create"
+      assert json_response(request(:get, "/v1/payment_intents", %{}))["data"] == []
+    end
+  end
+
+  describe "the first invoice of a new subscription" do
+    setup do
+      customer = json_response(request(:post, "/v1/customers", %{"email" => "first-invoice@example.com"}))
+      product = json_response(request(:post, "/v1/products", %{"name" => "First Invoice Plan"}))
+
+      price =
+        request(:post, "/v1/prices", %{
+          "currency" => "usd",
+          "product" => product["id"],
+          "recurring" => %{"interval" => "month"},
+          "unit_amount" => "3000"
+        })
+        |> json_response()
+
+      %{customer: customer, price: price, product: product}
     end
 
-    test "does not create invoice without default_incomplete", %{customer: customer, price: price} do
+    test "is paid by the customer's default payment method, and the subscription starts active", %{
+      customer: customer,
+      price: price
+    } do
+      make_chargeable(customer["id"])
+
+      sub = create_test_subscription(customer["id"], price["id"])
+
+      assert sub["status"] == "active"
+
+      invoice = json_response(request(:get, "/v1/invoices/#{sub["latest_invoice"]}", %{}))
+      assert invoice["status"] == "paid"
+      assert invoice["paid"] == true
+      assert invoice["subscription"] == sub["id"]
+      assert invoice["billing_reason"] == "subscription_create"
+      assert invoice["amount_due"] == 3000
+      assert invoice["amount_paid"] == 3000
+      assert invoice["amount_remaining"] == 0
+      assert String.starts_with?(invoice["number"], "inv_")
+      assert [%{"amount" => 3000}] = invoice["lines"]["data"]
+
+      payment_intent = json_response(request(:get, "/v1/payment_intents/#{invoice["payment_intent"]}", %{}))
+      assert payment_intent["status"] == "succeeded"
+      assert payment_intent["amount"] == 3000
+      assert payment_intent["invoice"] == invoice["id"]
+
+      charge = json_response(request(:get, "/v1/charges/#{invoice["charge"]}", %{}))
+      assert charge["id"] == payment_intent["latest_charge"]
+      assert charge["status"] == "succeeded"
+      assert charge["amount"] == 3000
+      assert String.starts_with?(charge["balance_transaction"], "txn_")
+    end
+
+    test "emits the subscription's event before the invoice and payment events", %{customer: customer, price: price} do
+      make_chargeable(customer["id"])
+      sub = create_test_subscription(customer["id"], price["id"])
+
+      types = event_types()
+
+      for type <- ~w(customer.subscription.created invoice.created invoice.finalized invoice.paid
+                     invoice.payment_succeeded payment_intent.created payment_intent.succeeded charge.succeeded) do
+        assert type in types
+      end
+
+      created = event_of_type("customer.subscription.created")
+      assert created["data"]["object"]["id"] == sub["id"]
+      assert created["data"]["object"]["status"] == "active"
+      assert created["data"]["object"]["latest_invoice"] == sub["latest_invoice"]
+    end
+
+    test "stays open, and the subscription incomplete, when there is nothing to charge", %{
+      customer: customer,
+      price: price
+    } do
+      sub = create_test_subscription(customer["id"], price["id"])
+
+      assert sub["status"] == "incomplete"
+
+      invoice = json_response(request(:get, "/v1/invoices/#{sub["latest_invoice"]}", %{}))
+      assert invoice["status"] == "open"
+      assert invoice["paid"] == false
+      assert invoice["amount_remaining"] == 3000
+      assert invoice["attempted"] == false
+
+      payment_intent = json_response(request(:get, "/v1/payment_intents/#{invoice["payment_intent"]}", %{}))
+      assert payment_intent["status"] == "requires_payment_method"
+      assert json_response(request(:get, "/v1/charges", %{}))["data"] == []
+      refute "invoice.paid" in event_types()
+    end
+
+    test "stays open with a failed charge when the default payment method declines", %{customer: customer, price: price} do
       sub_conn =
         request(:post, "/v1/subscriptions", %{
           "customer" => customer["id"],
-          "items" => [%{"price" => price["id"], "quantity" => "1"}],
-          "status" => "active"
+          "default_payment_method" => "pm_card_chargeDeclinedInsufficientFunds",
+          "items" => [%{"price" => price["id"]}]
         })
 
       assert sub_conn.status == 200
       sub = json_response(sub_conn)
+      assert sub["status"] == "incomplete"
+
+      invoice = json_response(request(:get, "/v1/invoices/#{sub["latest_invoice"]}", %{}))
+      assert invoice["status"] == "open"
+      assert invoice["attempted"] == true
+      assert invoice["attempt_count"] == 1
+
+      payment_intent = json_response(request(:get, "/v1/payment_intents/#{invoice["payment_intent"]}", %{}))
+      assert payment_intent["status"] == "requires_payment_method"
+      assert payment_intent["last_payment_error"]["decline_code"] == "insufficient_funds"
+
+      charge = json_response(request(:get, "/v1/charges/#{invoice["charge"]}", %{}))
+      assert charge["status"] == "failed"
+
+      types = event_types()
+      assert "invoice.payment_failed" in types
+      assert "payment_intent.payment_failed" in types
+      assert "charge.failed" in types
+    end
+
+    test "is refused with error_if_incomplete when it cannot be paid, and nothing is created", %{
+      customer: customer,
+      price: price
+    } do
+      conn =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "items" => [%{"price" => price["id"]}],
+          "payment_behavior" => "error_if_incomplete"
+        })
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["message"] =~ "no attached payment source or default payment method"
+
+      declined =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "default_payment_method" => "pm_card_chargeDeclined",
+          "items" => [%{"price" => price["id"]}],
+          "payment_behavior" => "error_if_incomplete"
+        })
+
+      assert declined.status == 402
+      assert json_response(declined)["error"]["code"] == "card_declined"
+
+      assert json_response(request(:get, "/v1/subscriptions", %{"status" => "all"}))["data"] == []
+      assert json_response(request(:get, "/v1/invoices", %{}))["data"] == []
+      assert event_types() -- ["customer.created", "product.created", "price.created", "plan.created"] == []
+    end
+
+    test "is open with a due date for send_invoice, and the subscription active", %{customer: customer, price: price} do
+      sub_conn =
+        request(:post, "/v1/subscriptions", %{
+          "collection_method" => "send_invoice",
+          "customer" => customer["id"],
+          "days_until_due" => "14",
+          "items" => [%{"price" => price["id"]}]
+        })
+
+      assert sub_conn.status == 200
+      sub = json_response(sub_conn)
+      assert sub["status"] == "active"
+      assert sub["collection_method"] == "send_invoice"
+
+      invoice = json_response(request(:get, "/v1/invoices/#{sub["latest_invoice"]}", %{}))
+      assert invoice["status"] == "open"
+      assert invoice["collection_method"] == "send_invoice"
+      assert invoice["payment_intent"] == nil
+      assert invoice["due_date"] - invoice["created"] == 14 * 86_400
+    end
+
+    test "is paid for 0 with no payment when the price is free", %{customer: customer, product: product} do
+      free =
+        request(:post, "/v1/prices", %{
+          "currency" => "usd",
+          "product" => product["id"],
+          "recurring" => %{"interval" => "month"},
+          "unit_amount" => "0"
+        })
+        |> json_response()
+
+      sub = create_test_subscription(customer["id"], free["id"])
 
       assert sub["status"] == "active"
-      assert is_nil(sub["latest_invoice"])
+
+      invoice = json_response(request(:get, "/v1/invoices/#{sub["latest_invoice"]}", %{}))
+      assert invoice["status"] == "paid"
+      assert invoice["total"] == 0
+      assert invoice["payment_intent"] == nil
     end
+
+    test "agrees with a seeded status", %{customer: customer, price: price} do
+      seed = fn status ->
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "items" => [%{"price" => price["id"]}],
+          "status" => status
+        })
+        |> json_response()
+      end
+
+      active = seed.("active")
+      assert active["status"] == "active"
+      paid = json_response(request(:get, "/v1/invoices/#{active["latest_invoice"]}", %{}))
+      assert paid["status"] == "paid"
+      assert paid["paid_out_of_band"] == true
+      assert paid["payment_intent"] == nil
+
+      past_due = seed.("past_due")
+      assert past_due["status"] == "past_due"
+      owed = json_response(request(:get, "/v1/invoices/#{past_due["latest_invoice"]}", %{}))
+      assert owed["status"] == "open"
+      assert String.starts_with?(owed["payment_intent"], "pi_")
+    end
+  end
+
+  defp event_types do
+    request(:get, "/v1/events", %{"limit" => "100"})
+    |> json_response()
+    |> Map.fetch!("data")
+    |> Enum.map(& &1["type"])
+  end
+
+  defp event_of_type(type) do
+    request(:get, "/v1/events", %{"limit" => "100"})
+    |> json_response()
+    |> Map.fetch!("data")
+    |> Enum.find(&(&1["type"] == type))
   end
 end

@@ -131,7 +131,7 @@ defmodule PaperTiger.Resources.SearchTest do
           "currency" => "usd",
           "product" => product["id"],
           "recurring" => %{"interval" => "month"},
-          "unit_amount" => 1200
+          "unit_amount" => 900
         })
 
       payment_intent =
@@ -157,9 +157,12 @@ defmodule PaperTiger.Resources.SearchTest do
           "total" => 1_200
         })
 
+      # Its first invoice is for 900, under the 1200 the invoice search asks for,
+      # and is paid by the payment method, which makes the subscription active.
       subscription =
         create_subscription(%{
           "customer" => customer["id"],
+          "default_payment_method" => "pm_card_visa",
           "items" => [%{"price" => price["id"]}],
           "metadata" => %{"case" => "subscription"}
         })

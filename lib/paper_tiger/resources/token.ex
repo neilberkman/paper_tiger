@@ -155,17 +155,12 @@ defmodule PaperTiger.Resources.Token do
     }
   end
 
-  defp infer_brand(number) when is_binary(number) do
-    cond do
-      String.starts_with?(number, "4") -> "Visa"
-      String.starts_with?(number, "5") -> "Mastercard"
-      String.starts_with?(number, "3") -> "American Express"
-      String.starts_with?(number, "6") -> "Discover"
-      true -> "Unknown"
-    end
-  end
-
-  defp infer_brand(_), do: "Unknown"
+  # Card objects name the brand for display, as Stripe's do.
+  defp infer_brand("4" <> _rest), do: "Visa"
+  defp infer_brand("5" <> _rest), do: "MasterCard"
+  defp infer_brand("3" <> _rest), do: "American Express"
+  defp infer_brand("6" <> _rest), do: "Discover"
+  defp infer_brand(_number), do: "Unknown"
 
   defp generate_fingerprint do
     :crypto.strong_rand_bytes(8)
