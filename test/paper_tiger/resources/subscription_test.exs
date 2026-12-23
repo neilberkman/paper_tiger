@@ -987,6 +987,72 @@ defmodule PaperTiger.Resources.SubscriptionTest do
     end
   end
 
+  describe "POST /v1/subscriptions/:id/resume" do
+    setup do
+      customer = json_response(request(:post, "/v1/customers", %{"email" => "resume@example.com"}))
+      product = json_response(request(:post, "/v1/products", %{"name" => "Resumable Plan"}))
+
+      price =
+        request(:post, "/v1/prices", %{
+          "currency" => "usd",
+          "product" => product["id"],
+          "recurring" => %{"interval" => "month"},
+          "unit_amount" => "2000"
+        })
+        |> json_response()
+
+      paused =
+        request(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "items" => [%{"price" => price["id"]}],
+          "status" => "paused"
+        })
+        |> json_response()
+
+      %{paused: paused}
+    end
+
+    test "activates a paused subscription and starts a new period", %{paused: paused} do
+      conn = request(:post, "/v1/subscriptions/#{paused["id"]}/resume", %{})
+
+      assert conn.status == 200
+      resumed = json_response(conn)
+      assert resumed["status"] == "active"
+      assert resumed["current_period_start"] >= paused["current_period_start"]
+
+      assert resumed["current_period_end"] - resumed["current_period_start"] ==
+               paused["current_period_end"] - paused["current_period_start"]
+
+      assert length(resumed["items"]["data"]) == 1
+
+      types = "/v1/events" |> then(&request(:get, &1, %{"limit" => "100"})) |> json_response() |> Map.fetch!("data")
+      assert "customer.subscription.resumed" in Enum.map(types, & &1["type"])
+    end
+
+    test "keeps the period when billing_cycle_anchor is unchanged", %{paused: paused} do
+      conn = request(:post, "/v1/subscriptions/#{paused["id"]}/resume", %{"billing_cycle_anchor" => "unchanged"})
+
+      assert conn.status == 200
+      resumed = json_response(conn)
+      assert resumed["status"] == "active"
+      assert resumed["current_period_start"] == paused["current_period_start"]
+      assert resumed["current_period_end"] == paused["current_period_end"]
+    end
+
+    test "refuses a subscription that is not paused", %{paused: paused} do
+      assert request(:post, "/v1/subscriptions/#{paused["id"]}/resume", %{}).status == 200
+
+      conn = request(:post, "/v1/subscriptions/#{paused["id"]}/resume", %{})
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["message"] =~ "Only a paused subscription can be resumed"
+    end
+
+    test "returns 404 for an unknown subscription" do
+      assert request(:post, "/v1/subscriptions/sub_missing/resume", %{}).status == 404
+    end
+  end
+
   describe "GET /v1/subscriptions - List subscriptions" do
     setup do
       # Create multiple subscriptions for a customer

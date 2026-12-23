@@ -7,11 +7,16 @@ defmodule PaperTiger.Resources.Card do
 
   ## Endpoints
 
-  - POST   /v1/customers/:customer_id/sources - Create card (attach to customer)
-  - GET    /v1/customers/:customer_id/sources/:id - Retrieve card
-  - POST   /v1/customers/:customer_id/sources/:id - Update card
-  - DELETE /v1/customers/:customer_id/sources/:id - Delete card (detach from customer)
-  - GET    /v1/customers/:customer_id/sources - List cards (filtered by customer)
+  Stripe serves a customer's cards under `/v1/customers/:customer/sources`
+  and `/v1/customers/:customer/cards`; `PaperTiger.Resources.CustomerSource`
+  handles those. The handlers in this module are mounted at `/v1/cards`, a
+  PaperTiger-only path with flat parameters that predates them:
+
+  - POST   /v1/cards      - Create card (`customer` in the body)
+  - GET    /v1/cards/:id  - Retrieve card
+  - POST   /v1/cards/:id  - Update card
+  - DELETE /v1/cards/:id  - Delete card
+  - GET    /v1/cards      - List cards (`customer` in the query)
 
   ## Card Object
 
@@ -131,6 +136,57 @@ defmodule PaperTiger.Resources.Card do
       )
     end
   end
+
+  @doc """
+  Inserts a card for `customer_id` from a token's card or from raw card
+  details, as `POST /v1/customers/:customer/sources` receives them.
+  """
+  @spec insert_for_customer(String.t(), map(), map() | nil) :: {:ok, map()}
+  def insert_for_customer(customer_id, details, metadata \\ nil) do
+    number = param(details, :number)
+
+    details
+    |> take_params(~w(address_city address_country address_line1 address_line2 address_state address_zip
+         brand country cvc_check exp_month exp_year fingerprint funding last4 name)a)
+    |> put_number_details(number)
+    |> Map.update(:brand, "Unknown", &display_brand/1)
+    |> Map.merge(%{customer: customer_id, metadata: metadata || %{}})
+    |> build_card()
+    |> Cards.insert()
+  end
+
+  # A card object names its brand for display ("Visa", "MasterCard"), where a
+  # payment method uses the lowercase identifier the test tokens carry.
+  @display_brands %{
+    "amex" => "American Express",
+    "diners" => "Diners Club",
+    "discover" => "Discover",
+    "jcb" => "JCB",
+    "mastercard" => "MasterCard",
+    "unionpay" => "UnionPay",
+    "visa" => "Visa"
+  }
+
+  defp display_brand(brand) when is_binary(brand), do: Map.get(@display_brands, String.downcase(brand), brand)
+  defp display_brand(_brand), do: "Unknown"
+
+  defp take_params(details, fields) do
+    for field <- fields, value = param(details, field), !is_nil(value), into: %{}, do: {field, value}
+  end
+
+  defp put_number_details(attrs, number) when is_binary(number) and number != "" do
+    attrs
+    |> Map.put_new(:last4, String.slice(number, -4..-1//1))
+    |> Map.put_new(:brand, brand_for_number(number))
+  end
+
+  defp put_number_details(attrs, _number), do: attrs
+
+  defp brand_for_number("4" <> _rest), do: "Visa"
+  defp brand_for_number("5" <> _rest), do: "MasterCard"
+  defp brand_for_number("3" <> _rest), do: "American Express"
+  defp brand_for_number("6" <> _rest), do: "Discover"
+  defp brand_for_number(_number), do: "Unknown"
 
   ## Private Functions
 

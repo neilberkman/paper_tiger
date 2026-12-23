@@ -116,34 +116,42 @@ defmodule PaperTiger.Resources.Token do
     }
   end
 
+  # `param/3` throughout: the nested card and bank account maps arrive with
+  # string keys, from form-encoded and JSON bodies alike.
   defp process_card(card_params) do
+    number = to_string(param(card_params, :number, ""))
+
     %{
-      brand: Map.get(card_params, :brand, infer_brand(Map.get(card_params, :number, ""))),
-      country: Map.get(card_params, :country),
-      cvc_check: Map.get(card_params, :cvc_check, "pass"),
-      exp_month: Map.get(card_params, :exp_month),
-      exp_year: Map.get(card_params, :exp_year),
+      brand: param(card_params, :brand, infer_brand(number)),
+      country: param(card_params, :country),
+      cvc_check: param(card_params, :cvc_check, "pass"),
+      exp_month: optional_integer(param(card_params, :exp_month)),
+      exp_year: optional_integer(param(card_params, :exp_year)),
       fingerprint: generate_fingerprint(),
       funding: "credit",
       id: generate_id("card"),
-      last4: String.slice(Map.get(card_params, :number, ""), -4..-1),
+      last4: String.slice(number, -4..-1//1),
+      name: param(card_params, :name),
       object: "card"
     }
   end
 
+  defp optional_integer(nil), do: nil
+  defp optional_integer(value), do: to_integer(value, nil)
+
   defp process_bank_account(bank_params) do
     %{
-      account_holder_name: Map.get(bank_params, :account_holder_name),
-      account_holder_type: Map.get(bank_params, :account_holder_type, "individual"),
-      bank_name: Map.get(bank_params, :bank_name),
-      country: Map.get(bank_params, :country, "US"),
-      currency: Map.get(bank_params, :currency, "usd"),
+      account_holder_name: param(bank_params, :account_holder_name),
+      account_holder_type: param(bank_params, :account_holder_type, "individual"),
+      bank_name: param(bank_params, :bank_name),
+      country: param(bank_params, :country, "US"),
+      currency: param(bank_params, :currency, "usd"),
       fingerprint: generate_fingerprint(),
       id: generate_id("ba"),
-      last4: String.slice(Map.get(bank_params, :account_number, ""), -4..-1),
+      last4: String.slice(to_string(param(bank_params, :account_number, "")), -4..-1//1),
       object: "bank_account",
-      routing_number: Map.get(bank_params, :routing_number),
-      status: "verified"
+      routing_number: param(bank_params, :routing_number),
+      status: "new"
     }
   end
 

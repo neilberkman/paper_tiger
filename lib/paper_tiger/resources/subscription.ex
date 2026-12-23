@@ -303,6 +303,60 @@ defmodule PaperTiger.Resources.Subscription do
   end
 
   @doc """
+  Resumes a paused subscription.
+
+  POST /v1/subscriptions/:id/resume
+
+  Only a subscription whose status is `paused` can be resumed. It becomes
+  `active`, and unless `billing_cycle_anchor` is `unchanged` a new billing
+  period starts now, which is Stripe's default.
+  """
+  @spec resume(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
+  def resume(conn, id) do
+    case Subscriptions.get(id) do
+      {:ok, %{status: "paused"} = subscription} ->
+        {:ok, resumed} = subscription |> resume_subscription(conn.params) |> Subscriptions.update()
+        resumed_with_items = load_subscription_items(resumed)
+
+        :telemetry.execute([:paper_tiger, :subscription, :resumed], %{}, %{object: resumed_with_items})
+
+        :telemetry.execute(
+          [:paper_tiger, :subscription, :updated],
+          %{},
+          telemetry_metadata(resumed_with_items, diff_attributes(subscription, resumed))
+        )
+
+        resumed_with_items
+        |> maybe_expand(conn.params)
+        |> then(&json_response(conn, 200, &1))
+
+      {:ok, %{status: status}} ->
+        error_response(
+          conn,
+          PaperTiger.Error.invalid_request(
+            "Only a paused subscription can be resumed; this subscription's status is #{status}."
+          )
+        )
+
+      {:error, :not_found} ->
+        error_response(conn, PaperTiger.Error.not_found("subscription", id))
+    end
+  end
+
+  defp resume_subscription(subscription, params) do
+    resumed = Map.merge(subscription, %{pause_collection: nil, status: "active"})
+
+    if Map.get(params, :billing_cycle_anchor) == "unchanged" do
+      resumed
+    else
+      now = PaperTiger.now()
+      length = subscription.current_period_end - subscription.current_period_start
+
+      Map.merge(resumed, %{billing_cycle_anchor: now, current_period_end: now + length, current_period_start: now})
+    end
+  end
+
+  @doc """
   Cancels a subscription immediately.
 
   POST /v1/subscriptions/:id/cancel

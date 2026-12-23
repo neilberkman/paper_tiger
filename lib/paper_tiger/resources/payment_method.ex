@@ -43,6 +43,7 @@ defmodule PaperTiger.Resources.PaymentMethod do
 
   import PaperTiger.Resource
 
+  alias PaperTiger.Store.Customers
   alias PaperTiger.Store.PaymentMethods
 
   @doc """
@@ -125,10 +126,62 @@ defmodule PaperTiger.Resources.PaymentMethod do
     pagination_opts = parse_pagination_params(conn.params)
     customer_id = get_string_param(conn.params, :customer)
 
-    payment_methods = PaymentMethods.find_by(:customer, customer_id)
+    payment_methods = :customer |> PaymentMethods.find_by(customer_id) |> filter_by_type(conn.params)
     result = PaperTiger.List.paginate(payment_methods, Map.put(pagination_opts, :url, "/v1/payment_methods"))
 
     json_response(conn, 200, result)
+  end
+
+  @doc """
+  Lists a customer's payment methods.
+
+  GET /v1/customers/:customer/payment_methods
+
+  `type` narrows the list to one payment method type.
+  """
+  @spec list_for_customer(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
+  def list_for_customer(conn, customer_id) do
+    case Customers.get(customer_id) do
+      {:ok, _customer} ->
+        url = "/v1/customers/#{customer_id}/payment_methods"
+
+        :customer
+        |> PaymentMethods.find_by(customer_id)
+        |> filter_by_type(conn.params)
+        |> PaperTiger.List.paginate(conn.params |> parse_pagination_params() |> Map.put(:url, url))
+        |> then(&json_response(conn, 200, &1))
+
+      {:error, :not_found} ->
+        error_response(conn, PaperTiger.Error.not_found("customer", customer_id))
+    end
+  end
+
+  @doc """
+  Retrieves one of a customer's payment methods.
+
+  GET /v1/customers/:customer/payment_methods/:payment_method
+
+  A payment method attached to another customer, or to none, is reported as
+  missing.
+  """
+  @spec retrieve_for_customer(Plug.Conn.t(), String.t(), String.t()) :: Plug.Conn.t()
+  def retrieve_for_customer(conn, customer_id, id) do
+    case PaymentMethods.get(id) do
+      {:ok, %{customer: ^customer_id} = payment_method} ->
+        payment_method
+        |> maybe_expand(conn.params)
+        |> then(&json_response(conn, 200, &1))
+
+      _missing_or_not_owned ->
+        error_response(conn, PaperTiger.Error.not_found("payment_method", id))
+    end
+  end
+
+  defp filter_by_type(payment_methods, params) do
+    case get_string_param(params, :type) do
+      nil -> payment_methods
+      type -> Enum.filter(payment_methods, &(&1.type == type))
+    end
   end
 
   defp get_string_param(params, key) do

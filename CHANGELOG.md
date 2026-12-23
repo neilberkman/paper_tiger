@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Customer payment sources at the paths Stripe serves them:
+  `/v1/customers/:customer/sources` to attach (from a token, a `src_` Source
+  or raw details), list, retrieve, update, detach and verify cards and bank
+  accounts, plus the `/v1/customers/:customer/cards` and
+  `/v1/customers/:customer/bank_accounts` forms. The first source attached
+  becomes the customer's `default_source`. Cards and bank accounts were
+  previously reachable only at `/v1/cards` and `/v1/bank_accounts`, which are
+  not Stripe paths; those remain.
+- `GET /v1/customers/:customer/payment_methods` and
+  `GET /v1/customers/:customer/payment_methods/:payment_method`.
+- `GET /v1/balance`, computed from the account's balance transactions. Funds
+  move from `pending` to `available` as PaperTiger's clock passes each
+  transaction's `available_on`.
+- `POST /v1/subscriptions/:id/resume` for a subscription whose status is
+  `paused`, with the `customer.subscription.resumed` event.
+
 ### Changed
 
 - CI now covers every Elixir version `mix.exs` declares. Elixir 1.17.3 joins
@@ -19,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `POST /v1/tokens` keeps the card and bank account details it is given. It
+  read them with atom keys, so a token came back with no `last4`, no expiry
+  and brand "Unknown".
+- `GET /v1/payment_methods` honors `type`.
 - PaperTiger compiles without warnings on Elixir 1.16 and 1.17. Loading init
   data referred to the built-in `JSON` module, which exists only from Elixir
   1.18; it now uses Jason, which is already a dependency.

@@ -45,6 +45,7 @@ defmodule PaperTiger.TelemetryHandler do
       [:paper_tiger, :subscription, :created],
       [:paper_tiger, :subscription, :updated],
       [:paper_tiger, :subscription, :deleted],
+      [:paper_tiger, :subscription, :resumed],
       # Invoice events
       [:paper_tiger, :invoice, :created],
       [:paper_tiger, :invoice, :updated],
