@@ -639,6 +639,21 @@ defmodule PaperTiger.Resources.CheckoutSession do
     end
   end
 
+  # A subscription created over the API already has its first invoice, open
+  # and waiting for a payment method: that is the invoice to pay. Building a
+  # new one from the subscription record found no items there and paid 0.
+  defp create_and_pay_subscription_invoice(%{latest_invoice: invoice_id} = subscription, customer_id, payment_method)
+       when is_binary(invoice_id) do
+    case Invoices.get(invoice_id) do
+      {:ok, %{status: "open"} = invoice} ->
+        PaperTiger.InvoicePayment.pay_open_invoice(invoice, payment_method.id)
+        :ok
+
+      _no_open_invoice ->
+        create_and_pay_subscription_invoice(Map.put(subscription, :latest_invoice, nil), customer_id, payment_method)
+    end
+  end
+
   defp create_and_pay_subscription_invoice(subscription, customer_id, payment_method) do
     now = PaperTiger.now()
     {:ok, subscription_with_items} = Subscriptions.get(subscription.id)

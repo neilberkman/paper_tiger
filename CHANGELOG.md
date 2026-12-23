@@ -5,6 +5,161 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-23
+
+### Added
+
+- Customer payment sources at the paths Stripe serves them:
+  `/v1/customers/:customer/sources` to attach (from a token, a `src_` Source
+  or raw details), list, retrieve, update, detach and verify cards and bank
+  accounts, plus the `/v1/customers/:customer/cards` and
+  `/v1/customers/:customer/bank_accounts` forms. The first source attached
+  becomes the customer's `default_source`. A token created through
+  `POST /v1/tokens` can be attached once; `tok_visa` and the other named test
+  tokens any number of times. A bank account is verified with the
+  microdeposit amounts Stripe's test mode sends, 32 and 45. Cards and bank
+  accounts were previously reachable only at `/v1/cards` and
+  `/v1/bank_accounts`, which are not Stripe paths; those remain.
+- Subscriptions, invoices and invoice line items now carry the fields of
+  Stripe's current API versions (`2025-03-31.basil` and later) alongside the
+  ones they already had, so an SDK pinned to either side reads what it
+  expects. Every field the `2026-12-16.endive` spec marks as always present
+  on these objects is now returned.
+  - Subscription: `billing_mode`, `currency`, `discounts`, `invoice_settings`
+    and the other always-present fields. Each item carries
+    `current_period_start` and `current_period_end`; the top-level pair and
+    `discount` remain.
+  - Invoice: `parent` (with `subscription_details.subscription` and the
+    subscription's `metadata`), `discounts`, `issuer`, `payment_settings`,
+    `total_taxes`, `customer_email` and `customer_name`, and the always-present
+    amounts and counters. `subscription`, `payment_intent`, `charge`, `paid`
+    and `tax` remain.
+  - Invoice line item: `object` is `line_item`, with `parent`, `pricing`,
+    `taxes`, `discounts` and `subtotal`. `price`, `proration`,
+    `subscription_item` and `type` remain.
+  - The upcoming and preview invoices carry the same fields.
+- `GET /v1/customers/:customer/payment_methods` and
+  `GET /v1/customers/:customer/payment_methods/:payment_method`.
+- `GET /v1/balance`, computed from the account's balance transactions. Funds
+  move from `pending` to `available` as PaperTiger's clock passes each
+  transaction's `available_on`.
+- `POST /v1/subscriptions/:id/resume` for a subscription whose status is
+  `paused`, with the `customer.subscription.resumed` event. No invoice is
+  issued for the new period, where Stripe issues one and waits for it to be
+  paid.
+
+### Changed
+
+- Creating a subscription now issues its first invoice, as Stripe does, and
+  the subscription's starting status follows from whether that invoice could
+  be paid. An invoice was previously created only for
+  `payment_behavior: default_incomplete`, and every other subscription started
+  `active` with `latest_invoice: nil`. **Suites that create a subscription for
+  a customer with no payment method and expect `active` will now see
+  `incomplete`**; give the customer a default payment method, pass
+  `default_payment_method`, or seed the state with `status`.
+  - With a payment method or source to charge, the invoice is paid through a
+    succeeded PaymentIntent and a Charge, and the subscription is `active`.
+    A payment method or source counts only if it exists and is not attached
+    to another customer. Passing a `default_payment_method` that does not
+    exist returns 404, and one attached to another customer 400.
+  - With nothing to charge, the invoice is open with a PaymentIntent in
+    `requires_payment_method`, and the subscription is `incomplete`.
+  - With a decline test card, the invoice is open with a failed Charge, and
+    the subscription is `incomplete`.
+  - In a trial, or when nothing is owed, the invoice is paid for 0 with no
+    PaymentIntent.
+  - With `collection_method: send_invoice`, the invoice is open with a
+    `due_date` and the subscription is `active`. `collection_method` and
+    `days_until_due` were previously ignored on create.
+  - `payment_behavior: error_if_incomplete` refuses the request, and creates
+    nothing, when the first invoice cannot be paid.
+  - New events on create: `invoice.created`, `invoice.finalized`, and, as they
+    apply, `invoice.paid`, `invoice.payment_succeeded`,
+    `invoice.payment_failed`, and the PaymentIntent and Charge events.
+    `customer.subscription.created` comes first and carries the final status.
+  - The `status` seeding parameter still sets the subscription's status.
+    Where there is an amount to collect by charging, the first invoice agrees
+    with it: open for `incomplete`, `incomplete_expired`, `past_due` and
+    `unpaid`, otherwise paid, and marked `paid_out_of_band` when there was
+    nothing to charge. A trial, an amount of 0 and `send_invoice` are decided
+    first, as above.
+  - Paying that invoice later brings the rest along. Confirming or capturing
+    the invoice's PaymentIntent credits the invoice with what was collected;
+    `POST /v1/invoices/:id/pay` marks the PaymentIntent succeeded and records
+    a Charge, unless `paid_out_of_band` is set. Once the invoice is paid in
+    full, a subscription that was `incomplete`, `past_due` or `unpaid`
+    becomes `active`, with a `customer.subscription.updated` event.
+- `POST /v1/invoices/:id/pay` refuses an invoice that is already paid, with
+  400 `invoice_already_paid`, and one that is void. It previously marked the
+  invoice paid again and emitted `invoice.paid` again.
+- Confirming a PaymentIntent now needs something to charge, as it does on
+  Stripe. This applies to `POST /v1/payment_intents/:id/confirm` and to
+  `confirm=true` on create. **Suites that confirmed a PaymentIntent with no
+  payment method must now pass one**, for example `pm_card_visa`.
+  - With no `payment_method`, `payment_method_data`, `confirmation_token` or
+    legacy `source`, the confirmation returns 400
+    `payment_intent_unexpected_state`. It previously succeeded and created a
+    charge.
+  - A `payment_method` that does not exist returns 404, as does a legacy
+    `source` that does not exist. Both previously succeeded.
+  - A `payment_method` attached to a customer other than the PaymentIntent's
+    returns 400. It previously succeeded.
+  - The decline test cards (`pm_card_chargeDeclined`,
+    `pm_card_chargeDeclinedInsufficientFunds` and the rest) now decline: the
+    response is a 402 card error carrying the PaymentIntent, which returns to
+    `requires_payment_method` with `last_payment_error` set and a failed
+    Charge as `latest_charge`. `payment_intent.payment_failed` and
+    `charge.failed` are emitted. They previously succeeded.
+  - `payment_method_data` is accepted on confirm and on create with
+    `confirm=true`, and creates the payment method.
+- CI now covers every Elixir version `mix.exs` declares. Elixir 1.17.3 joins
+  the main matrix, and the hackney 1.x smoke test also runs on Elixir 1.16.3
+  with OTP 26, the only place 1.16 can run: the suite's test-only hackney 4.x
+  dependency chain needs OTP 27. The Elixir requirement is now written as
+  `~> 1.16`, which is what the longer expression already meant.
+- The GitHub Actions used by the workflows moved to their current major
+  versions.
+
+### Fixed
+
+- `GET /v1/invoices` includes each invoice's line items. They were returned
+  only when an invoice was retrieved.
+- `GET /v1/subscription_items` returns the items of the subscription asked
+  for. It returned every subscription item.
+- `POST /v1/subscription_items/:id` stores `quantity` as an integer when it
+  arrives form-encoded.
+- `POST /v1/tokens` keeps the card and bank account details it is given. It
+  read them with atom keys, so a token came back with no `last4`, no expiry
+  and brand "Unknown".
+- `GET /v1/payment_methods` honors `type`.
+- PaperTiger compiles without warnings on Elixir 1.16 and 1.17. Loading init
+  data referred to the built-in `JSON` module, which exists only from Elixir
+  1.18; it now uses Jason, which is already a dependency.
+- The billing engine renews subscriptions created over HTTP. It read a
+  subscription's items from the subscription record, where such a
+  subscription has none, so every renewal failed with `no_price_or_plan`,
+  and it crashed on one whose items had been updated. It now reads the
+  items from their store and bills each item's price times its quantity.
+- The billing engine records a renewal invoice as the subscription's
+  `latest_invoice`, and no longer retries the invoice issued at creation as
+  if it were a renewal. Paying a renewal invoice it could not collect moves
+  the subscription into its next period; the engine used to find that period
+  still due and bill it a second time.
+- Completing a setup-mode Checkout Session for a customer with an incomplete
+  subscription pays that subscription's open invoice. It created a second
+  invoice, for 0, and left the real one unpaid.
+- `POST /v1/subscriptions/:id` with `items` no longer replaces the stored
+  subscription's items list with the raw request list.
+- An idempotent replay now carries the same object as the first response.
+  Handlers saved the object part way through the request, so a replayed
+  subscription had no items and none of the request's expansions. The
+  response is now saved once, from the JSON object that was sent.
+- A successful request to an endpoint that did not save its response, such as
+  `POST /v1/payment_intents/:id/confirm`, no longer leaves its
+  `Idempotency-Key` reserved. A retry under the same key previously returned
+  409 "currently being processed" for 24 hours.
+
 ## [1.6.2] - 2026-12-22
 
 ### Changed

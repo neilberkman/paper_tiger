@@ -43,6 +43,7 @@ defmodule PaperTiger.Resources.PaymentMethod do
 
   import PaperTiger.Resource
 
+  alias PaperTiger.Store.Customers
   alias PaperTiger.Store.PaymentMethods
 
   @doc """
@@ -125,17 +126,72 @@ defmodule PaperTiger.Resources.PaymentMethod do
     pagination_opts = parse_pagination_params(conn.params)
     customer_id = get_string_param(conn.params, :customer)
 
-    payment_methods = PaymentMethods.find_by(:customer, customer_id)
+    payment_methods = :customer |> PaymentMethods.find_by(customer_id) |> filter_by_type(conn.params)
     result = PaperTiger.List.paginate(payment_methods, Map.put(pagination_opts, :url, "/v1/payment_methods"))
 
     json_response(conn, 200, result)
   end
 
+  @doc """
+  Lists a customer's payment methods.
+
+  GET /v1/customers/:customer/payment_methods
+
+  `type` narrows the list to one payment method type.
+  """
+  @spec list_for_customer(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
+  def list_for_customer(conn, customer_id) do
+    case Customers.get(customer_id) do
+      {:ok, _customer} ->
+        url = "/v1/customers/#{customer_id}/payment_methods"
+
+        :customer
+        |> PaymentMethods.find_by(customer_id)
+        |> filter_by_type(conn.params)
+        |> PaperTiger.List.paginate(conn.params |> parse_pagination_params() |> Map.put(:url, url))
+        |> then(&json_response(conn, 200, &1))
+
+      {:error, :not_found} ->
+        error_response(conn, PaperTiger.Error.not_found("customer", customer_id))
+    end
+  end
+
+  @doc """
+  Retrieves one of a customer's payment methods.
+
+  GET /v1/customers/:customer/payment_methods/:payment_method
+
+  A payment method attached to another customer, or to none, is reported as
+  missing.
+  """
+  @spec retrieve_for_customer(Plug.Conn.t(), String.t(), String.t()) :: Plug.Conn.t()
+  def retrieve_for_customer(conn, customer_id, id) do
+    case PaymentMethods.get(id) do
+      {:ok, %{customer: ^customer_id} = payment_method} ->
+        payment_method
+        |> maybe_expand(conn.params)
+        |> then(&json_response(conn, 200, &1))
+
+      _missing_or_not_owned ->
+        error_response(conn, PaperTiger.Error.not_found("payment_method", id))
+    end
+  end
+
+  defp filter_by_type(payment_methods, params) do
+    case get_string_param(params, :type) do
+      nil -> payment_methods
+      type -> Enum.filter(payment_methods, &(&1.type == type))
+    end
+  end
+
+  # Anything that is not a string or an atom (a nested map from `type[x]=y`,
+  # say) is treated as absent.
   defp get_string_param(params, key) do
     case Map.get(params, key) do
       nil -> nil
       val when is_binary(val) -> val
       val when is_atom(val) -> Atom.to_string(val)
+      _other -> nil
     end
   end
 
@@ -200,6 +256,52 @@ defmodule PaperTiger.Resources.PaymentMethod do
   end
 
   ## Private Functions
+
+  @doc """
+  Fetches a payment method, loading Stripe's test payment methods
+  (`pm_card_visa` and the rest) the first time one of them is asked for.
+  """
+  @spec fetch(term()) :: {:ok, map()} | {:error, :not_found}
+  def fetch(id) when is_binary(id) do
+    with {:error, :not_found} <- PaymentMethods.get(id),
+         true <- id in PaperTiger.TestTokens.payment_method_ids() do
+      {:ok, _stats} = PaperTiger.TestTokens.load()
+      PaymentMethods.get(id)
+    else
+      {:ok, payment_method} -> {:ok, payment_method}
+      _not_found -> {:error, :not_found}
+    end
+  end
+
+  def fetch(_id), do: {:error, :not_found}
+
+  @payment_method_data_fields ~w(billing_details card metadata type)a
+
+  @doc """
+  Inserts the payment method a `payment_method_data` block describes, as the
+  intent create and confirm endpoints accept in place of `payment_method`.
+  The block arrives string-keyed, so it is read with `param/3`.
+  """
+  @spec create_from_data(map()) :: {:ok, map()} | {:error, :missing_payment_method}
+  def create_from_data(payment_method_data) when is_map(payment_method_data) do
+    if is_binary(param(payment_method_data, :type)) do
+      params =
+        for field <- @payment_method_data_fields,
+            value = param(payment_method_data, field),
+            !is_nil(value),
+            into: %{},
+            do: {field, value}
+
+      params
+      |> build_payment_method()
+      |> Map.put(:us_bank_account, param(payment_method_data, :us_bank_account))
+      |> PaymentMethods.insert()
+    else
+      {:error, :missing_payment_method}
+    end
+  end
+
+  def create_from_data(_payment_method_data), do: {:error, :missing_payment_method}
 
   # Additional fields
   defp build_payment_method(params) do

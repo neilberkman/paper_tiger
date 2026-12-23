@@ -51,6 +51,7 @@ defmodule PaperTiger.BillingEngine do
   alias PaperTiger.Store.PaymentIntents
   alias PaperTiger.Store.Plans
   alias PaperTiger.Store.Prices
+  alias PaperTiger.Store.SubscriptionItems
   alias PaperTiger.Store.Subscriptions
 
   require Logger
@@ -234,6 +235,8 @@ defmodule PaperTiger.BillingEngine do
     with {:ok, customer} <- Customers.get(customer_id),
          {:ok, amount, currency} <- get_subscription_amount(subscription),
          {:ok, invoice} <- get_or_create_invoice(subscription, customer, amount, currency),
+         # Later steps write this map back, so it has to carry the invoice too.
+         subscription = Map.put(subscription, :latest_invoice, invoice.id),
          {:ok, payment_result} <- attempt_payment(invoice, customer, state) do
       case payment_result do
         :succeeded ->
@@ -258,16 +261,25 @@ defmodule PaperTiger.BillingEngine do
         {:ok, existing_invoice}
 
       :not_found ->
-        create_subscription_invoice(subscription, customer, amount, currency)
+        with {:ok, invoice} <- create_subscription_invoice(subscription, customer, amount, currency) do
+          # The renewal invoice is now the subscription's latest, which is what
+          # ties a later payment of it back to the subscription.
+          {:ok, _subscription} = subscription |> Map.put(:latest_invoice, invoice.id) |> Subscriptions.update()
+          {:ok, invoice}
+        end
     end
   end
 
   defp find_open_invoice_for_subscription(subscription_id) do
     %{data: invoices} = Invoices.list(%{limit: 100})
 
+    # An open invoice from an earlier failed renewal is retried. The invoice
+    # issued when the subscription was created is not a renewal, even if it
+    # is still open (a send_invoice subscription's is).
     case Enum.find(invoices, fn inv ->
            (inv[:subscription] == subscription_id or inv["subscription"] == subscription_id) and
-             (inv[:status] == "open" or inv["status"] == "open")
+             (inv[:status] == "open" or inv["status"] == "open") and
+             inv[:billing_reason] != "subscription_create"
          end) do
       nil -> :not_found
       invoice -> {:ok, invoice}
@@ -275,13 +287,39 @@ defmodule PaperTiger.BillingEngine do
   end
 
   defp get_subscription_amount(subscription) do
-    items = subscription[:items] || subscription["items"] || %{}
-    item_data = items[:data] || items["data"] || []
-
-    case item_data do
-      [first_item | _] -> get_price_amount(first_item[:price] || first_item["price"])
+    case subscription_items(subscription) do
       [] -> get_amount_from_plan(subscription)
+      items -> items_amount(items)
     end
+  end
+
+  # A subscription created over HTTP keeps its items in their own store and
+  # an empty list on its record. One inserted directly, as seeds and some
+  # tests do, may carry them on the record. The store wins when it has any.
+  defp subscription_items(subscription) do
+    case SubscriptionItems.find_by(:subscription, subscription.id) do
+      [] -> embedded_items(subscription)
+      items -> Enum.sort_by(items, & &1.created, :asc)
+    end
+  end
+
+  defp embedded_items(subscription) do
+    case subscription[:items] || subscription["items"] do
+      %{} = items -> items[:data] || items["data"] || []
+      _no_items -> []
+    end
+  end
+
+  # Every item's price times its quantity, in the first item's currency.
+  defp items_amount(items) do
+    Enum.reduce_while(items, {:ok, 0, nil}, fn item, {:ok, total, currency} ->
+      quantity = item[:quantity] || item["quantity"] || 1
+
+      case get_price_amount(item[:price] || item["price"]) do
+        {:ok, unit_amount, item_currency} -> {:cont, {:ok, total + unit_amount * quantity, currency || item_currency}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   defp get_amount_from_plan(subscription) do
@@ -513,6 +551,13 @@ defmodule PaperTiger.BillingEngine do
     end
   end
 
+  @doc """
+  Moves a subscription into its next billing period, as a collected renewal
+  does, and emits `customer.subscription.updated`.
+  """
+  @spec advance_period(map()) :: :ok
+  def advance_period(subscription), do: advance_subscription_period(subscription)
+
   defp advance_subscription_period(subscription) do
     {interval, interval_count} = get_billing_interval(subscription)
     current_end = subscription[:current_period_end] || subscription["current_period_end"] || PaperTiger.now()
@@ -551,10 +596,7 @@ defmodule PaperTiger.BillingEngine do
   end
 
   defp get_interval_from_items(subscription) do
-    items = subscription[:items] || %{}
-    item_data = items[:data] || []
-
-    case item_data do
+    case subscription_items(subscription) do
       [first | _] ->
         price = first[:price]
 

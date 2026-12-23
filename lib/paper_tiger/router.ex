@@ -61,6 +61,7 @@ defmodule PaperTiger.Router do
   alias PaperTiger.Resources.AccountLink
   alias PaperTiger.Resources.ApplicationFee
   alias PaperTiger.Resources.ApplicationFeeRefund
+  alias PaperTiger.Resources.Balance
   alias PaperTiger.Resources.BalanceTransaction
   alias PaperTiger.Resources.BankAccount
   alias PaperTiger.Resources.BillingPortalConfiguration
@@ -75,6 +76,7 @@ defmodule PaperTiger.Router do
   alias PaperTiger.Resources.Customer
   alias PaperTiger.Resources.CustomerBalanceTransaction
   alias PaperTiger.Resources.CustomerSession
+  alias PaperTiger.Resources.CustomerSource
   alias PaperTiger.Resources.Dispute
   alias PaperTiger.Resources.Event
   alias PaperTiger.Resources.Invoice
@@ -259,6 +261,46 @@ defmodule PaperTiger.Router do
     CustomerBalanceTransaction.list(conn, customer_id)
   end
 
+  # Cards and bank accounts attached to a customer. `cards` and
+  # `bank_accounts` are the same endpoints restricted to one kind of object.
+  post "/v1/customers/:customer_id/sources/:id/verify" do
+    CustomerSource.verify(conn, customer_id, id)
+  end
+
+  post "/v1/customers/:customer_id/bank_accounts/:id/verify" do
+    CustomerSource.verify(conn, customer_id, id)
+  end
+
+  for {segment, kind} <- [{"sources", :any}, {"cards", :card}, {"bank_accounts", :bank_account}] do
+    post "/v1/customers/:customer_id/#{segment}" do
+      CustomerSource.create(conn, customer_id, unquote(kind))
+    end
+
+    get "/v1/customers/:customer_id/#{segment}" do
+      CustomerSource.list(conn, customer_id, unquote(kind))
+    end
+
+    get "/v1/customers/:customer_id/#{segment}/:id" do
+      CustomerSource.retrieve(conn, customer_id, id, unquote(kind))
+    end
+
+    post "/v1/customers/:customer_id/#{segment}/:id" do
+      CustomerSource.update(conn, customer_id, id, unquote(kind))
+    end
+
+    delete "/v1/customers/:customer_id/#{segment}/:id" do
+      CustomerSource.delete(conn, customer_id, id, unquote(kind))
+    end
+  end
+
+  get "/v1/customers/:customer_id/payment_methods" do
+    PaymentMethod.list_for_customer(conn, customer_id)
+  end
+
+  get "/v1/customers/:customer_id/payment_methods/:id" do
+    PaymentMethod.retrieve_for_customer(conn, customer_id, id)
+  end
+
   get "/v1/customers/:customer_id/cash_balance" do
     CashBalance.retrieve(conn, customer_id)
   end
@@ -371,6 +413,11 @@ defmodule PaperTiger.Router do
   stripe_resource("subscription_schedules", SubscriptionSchedule, except: [:delete])
   stripe_resource("invoiceitems", InvoiceItem, [])
   stripe_resource("topups", Topup, except: [:delete])
+
+  get "/v1/balance" do
+    Balance.retrieve(conn)
+  end
+
   stripe_resource("balance_transactions", BalanceTransaction, only: [:retrieve, :list])
   stripe_resource("disputes", Dispute, only: [:retrieve, :update, :list])
 
@@ -447,6 +494,10 @@ defmodule PaperTiger.Router do
 
   post "/v1/subscriptions/:id/cancel" do
     Subscription.cancel(conn, id)
+  end
+
+  post "/v1/subscriptions/:id/resume" do
+    Subscription.resume(conn, id)
   end
 
   ## Custom Subscription Schedule Endpoints

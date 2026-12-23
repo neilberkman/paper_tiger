@@ -1,7 +1,8 @@
-defmodule PaperTiger.IdempotencyErrorTest do
+defmodule PaperTiger.IdempotencySettlementTest do
   @moduledoc """
-  An idempotency key whose request ended in an error. A retry under the same
-  key runs again; it must not get the 409 meant for a concurrent duplicate.
+  What happens to an idempotency key once its request has a response. A retry
+  under the same key must never get the 409 meant for a concurrent duplicate:
+  after an error it runs again, after a success it is replayed.
   """
 
   use PaperTiger.RouterCase, async: true, encoding: :form
@@ -31,6 +32,30 @@ defmodule PaperTiger.IdempotencyErrorTest do
     assert replayed.status == 200
     assert Plug.Conn.get_resp_header(replayed, "x-idempotency-cached") == ["true"]
     assert json_response(replayed)["id"] == json_response(created)["id"]
+  end
+
+  test "a successful action endpoint is replayed, not run twice" do
+    headers = [{"idempotency-key", "confirm-once"}]
+
+    payment_intent =
+      request(:post, "/v1/payment_intents", %{
+        "amount" => "1500",
+        "currency" => "usd",
+        "payment_method" => "pm_card_visa"
+      })
+      |> json_response()
+
+    first = request(:post, "/v1/payment_intents/#{payment_intent["id"]}/confirm", %{}, headers)
+    assert first.status == 200
+    assert json_response(first)["status"] == "succeeded"
+
+    # Run again, a confirm would be refused: the intent has already succeeded.
+    second = request(:post, "/v1/payment_intents/#{payment_intent["id"]}/confirm", %{}, headers)
+    assert second.status == 200
+    assert Plug.Conn.get_resp_header(second, "x-idempotency-cached") == ["true"]
+    assert json_response(second) == json_response(first)
+
+    assert length(json_response(request(:get, "/v1/charges"))["data"]) == 1
   end
 
   test "a declined SetupIntent create can be retried under the same key" do

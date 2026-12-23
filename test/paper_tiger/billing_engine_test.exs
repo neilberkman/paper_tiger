@@ -71,6 +71,124 @@ defmodule PaperTiger.BillingEngineTest do
     %{customer: customer}
   end
 
+  describe "a subscription created over HTTP" do
+    # Its items live in their own store, and its record carries an empty list.
+    test "is renewed for every item times its quantity, after its items were updated" do
+      request = fn method, path, params ->
+        conn = PaperTiger.RouterCase.request(method, path, params, [], "sk_test_billing_engine", :form)
+        assert conn.status == 200
+        PaperTiger.RouterCase.json_response(conn)
+      end
+
+      customer = request.(:post, "/v1/customers", %{"email" => "renewed@example.com"})
+      product = request.(:post, "/v1/products", %{"name" => "Renewed plan"})
+
+      price =
+        request.(:post, "/v1/prices", %{
+          "currency" => "eur",
+          "product" => product["id"],
+          "recurring" => %{"interval" => "month"},
+          "unit_amount" => "1500"
+        })
+
+      subscription =
+        request.(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "default_payment_method" => "pm_card_visa",
+          "items" => [%{"price" => price["id"], "quantity" => "2"}]
+        })
+
+      [item] = subscription["items"]["data"]
+
+      request.(:post, "/v1/subscriptions/#{subscription["id"]}", %{
+        "items" => [%{"id" => item["id"], "quantity" => "3"}],
+        "proration_behavior" => "none"
+      })
+
+      {:ok, stored} = Subscriptions.get(subscription["id"])
+      assert is_map(stored.items)
+      period_end = PaperTiger.now() - 10
+      {:ok, _due} = Subscriptions.update(%{stored | current_period_end: period_end})
+
+      start_supervised!({BillingEngine, []})
+      BillingEngine.set_mode(:happy_path)
+
+      assert {:ok, %{failed: 0, processed: 1, succeeded: 1}} = BillingEngine.process_billing()
+
+      renewal =
+        "/v1/invoices"
+        |> then(&request.(:get, &1, %{"subscription" => subscription["id"]}))
+        |> Map.fetch!("data")
+        |> Enum.find(&(&1["id"] != subscription["latest_invoice"]))
+
+      assert renewal["status"] == "paid"
+      assert renewal["amount_due"] == 4500
+      assert renewal["currency"] == "eur"
+      assert renewal["parent"]["subscription_details"]["subscription"] == subscription["id"]
+      assert String.starts_with?(renewal["number"], "inv_")
+
+      renewed = request.(:get, "/v1/subscriptions/#{subscription["id"]}", %{})
+      assert renewed["current_period_start"] == period_end
+      assert renewed["current_period_end"] > period_end
+      assert hd(renewed["items"]["data"])["current_period_end"] == renewed["current_period_end"]
+    end
+  end
+
+  describe "a renewal the engine could not collect" do
+    test "paid by hand, moves the subscription on so the period is not billed again" do
+      request = fn method, path, params ->
+        conn = PaperTiger.RouterCase.request(method, path, params, [], "sk_test_billing_engine", :form)
+        assert conn.status == 200
+        PaperTiger.RouterCase.json_response(conn)
+      end
+
+      customer = request.(:post, "/v1/customers", %{"email" => "dunning@example.com"})
+      product = request.(:post, "/v1/products", %{"name" => "Dunning plan"})
+
+      price =
+        request.(:post, "/v1/prices", %{
+          "currency" => "usd",
+          "product" => product["id"],
+          "recurring" => %{"interval" => "month"},
+          "unit_amount" => "2000"
+        })
+
+      subscription =
+        request.(:post, "/v1/subscriptions", %{
+          "customer" => customer["id"],
+          "default_payment_method" => "pm_card_visa",
+          "items" => [%{"price" => price["id"]}]
+        })
+
+      {:ok, stored} = Subscriptions.get(subscription["id"])
+      period_end = PaperTiger.now() - 10
+      {:ok, _due} = Subscriptions.update(%{stored | current_period_end: period_end})
+
+      start_supervised!({BillingEngine, []})
+      BillingEngine.set_mode(:happy_path)
+      BillingEngine.simulate_failure(customer["id"], :card_declined)
+
+      assert {:ok, %{failed: 1, processed: 1}} = BillingEngine.process_billing()
+
+      {:ok, after_failure} = Subscriptions.get(subscription["id"])
+      refute after_failure.latest_invoice == subscription["latest_invoice"]
+      renewal = request.(:get, "/v1/invoices/#{after_failure.latest_invoice}", %{})
+      assert renewal["status"] == "open"
+      assert renewal["billing_reason"] == "subscription_cycle"
+
+      BillingEngine.clear_simulation(customer["id"])
+      paid = request.(:post, "/v1/invoices/#{renewal["id"]}/pay", %{})
+      assert paid["status"] == "paid"
+
+      {:ok, moved_on} = Subscriptions.get(subscription["id"])
+      assert moved_on.current_period_start == period_end
+      assert moved_on.current_period_end > PaperTiger.now()
+
+      assert {:ok, %{processed: 0}} = BillingEngine.process_billing()
+      assert length(request.(:get, "/v1/invoices", %{"subscription" => subscription["id"]})["data"]) == 2
+    end
+  end
+
   describe "process_billing/0" do
     test "processes subscription that is due", %{customer: customer} do
       now = PaperTiger.now()

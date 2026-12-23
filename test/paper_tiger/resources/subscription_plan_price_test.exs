@@ -73,6 +73,7 @@ defmodule PaperTiger.Resources.SubscriptionPlanPriceTest do
       conn =
         conn(:post, "/v1/subscriptions", %{
           customer: "cus_test",
+          default_payment_method: "pm_card_visa",
           items: [%{price: "price_test_monthly", quantity: 1}]
         })
         |> put_req_header("authorization", "Bearer test_key")
@@ -99,6 +100,7 @@ defmodule PaperTiger.Resources.SubscriptionPlanPriceTest do
       conn =
         conn(:post, "/v1/subscriptions", %{
           customer: "cus_test",
+          default_payment_method: "pm_card_visa",
           items: [%{price: "plan_test_monthly", quantity: 1}]
         })
         |> put_req_header("authorization", "Bearer test_key")
@@ -149,6 +151,7 @@ defmodule PaperTiger.Resources.SubscriptionPlanPriceTest do
       {:ok, subscription} =
         conn(:post, "/v1/subscriptions", %{
           customer: "cus_test",
+          default_payment_method: "pm_card_visa",
           items: [%{price: "price_test_monthly", quantity: 1}]
         })
         |> put_req_header("authorization", "Bearer test_key")

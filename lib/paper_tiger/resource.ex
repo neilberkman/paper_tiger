@@ -210,18 +210,14 @@ defmodule PaperTiger.Resource do
   def respond_to_search({:error, error}, conn), do: error_response(conn, error)
 
   @doc """
-  Stores a response for idempotency if an idempotency key is present.
-  """
-  @spec maybe_store_idempotency(Plug.Conn.t(), map()) :: :ok
-  def maybe_store_idempotency(conn, response) do
-    case Map.get(conn.assigns, :idempotency_key) do
-      nil ->
-        :ok
+  Kept so existing handlers keep compiling; it does nothing.
 
-      key ->
-        PaperTiger.Idempotency.store(key, response, PaperTiger.Idempotency.request_fingerprint(conn))
-    end
-  end
+  Handlers used to save their response for idempotent replay here, part way
+  through the request and before expansion. `PaperTiger.Plugs.Idempotency`
+  now saves the body that is actually sent, once the request has finished.
+  """
+  @spec maybe_store_idempotency(Plug.Conn.t(), term()) :: :ok
+  def maybe_store_idempotency(_conn, _response), do: :ok
 
   @doc """
   Extracts pagination parameters from request params.

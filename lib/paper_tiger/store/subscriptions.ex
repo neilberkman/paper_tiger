@@ -30,7 +30,8 @@ defmodule PaperTiger.Store.Subscriptions do
   use PaperTiger.Store,
     table: :paper_tiger_subscriptions,
     resource: "subscription",
-    prefix: "sub"
+    prefix: "sub",
+    shape: {PaperTiger.Shapes, :subscription}
 
   @deprecated "Use find_by/2"
   def find_by_customer(value), do: find_by(:customer, value)

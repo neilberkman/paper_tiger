@@ -78,10 +78,11 @@ defmodule PaperTiger.WebhookCollectionTest do
 
       clear_delivered_webhooks()
 
-      # Create subscription
+      # Create subscription, with a payment method so its first invoice is paid
       {:ok, subscription} =
         TestClient.create_subscription(%{
           "customer" => customer["id"],
+          "default_payment_method" => "pm_card_visa",
           "items" => [%{"price" => price["id"]}]
         })
 

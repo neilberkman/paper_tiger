@@ -4,11 +4,17 @@ defmodule PaperTiger.Resources.BankAccount do
 
   ## Endpoints
 
-  - POST   /v1/customers/:customer_id/bank_accounts      - Create bank account
-  - GET    /v1/customers/:customer_id/bank_accounts/:id  - Retrieve bank account
-  - POST   /v1/customers/:customer_id/bank_accounts/:id  - Update bank account
-  - DELETE /v1/customers/:customer_id/bank_accounts/:id  - Delete bank account
-  - GET    /v1/customers/:customer_id/bank_accounts      - List bank accounts
+  Stripe serves a customer's bank accounts under
+  `/v1/customers/:customer/sources` and `/v1/customers/:customer/bank_accounts`;
+  `PaperTiger.Resources.CustomerSource` handles those. The handlers in this
+  module are mounted at `/v1/bank_accounts`, a PaperTiger-only path with flat
+  parameters that predates them:
+
+  - POST   /v1/bank_accounts      - Create bank account (`customer` in the body)
+  - GET    /v1/bank_accounts/:id  - Retrieve bank account
+  - POST   /v1/bank_accounts/:id  - Update bank account
+  - DELETE /v1/bank_accounts/:id  - Delete bank account
+  - GET    /v1/bank_accounts      - List bank accounts
 
   ## BankAccount Object
 
@@ -124,6 +130,33 @@ defmodule PaperTiger.Resources.BankAccount do
   def list(conn), do: list_response(conn, BankAccounts)
 
   ## Private Functions
+
+  @doc """
+  Inserts a bank account for `customer_id` from a token's bank account or
+  from raw account details, as `POST /v1/customers/:customer/sources`
+  receives them. An account attached this way starts unverified, unless the
+  token it came from says otherwise.
+  """
+  @spec insert_for_customer(String.t(), map(), map() | nil) :: {:ok, map()}
+  def insert_for_customer(customer_id, details, metadata \\ nil) do
+    fields = ~w(account_holder_name account_holder_type account_number bank_name country currency routing_number)a
+    attrs = for field <- fields, value = param(details, field), !is_nil(value), into: %{}, do: {field, value}
+
+    bank_account =
+      attrs
+      |> Map.merge(%{customer: customer_id, metadata: metadata || %{}})
+      |> build_bank_account()
+      |> Map.put(:status, param(details, :status, "new"))
+
+    # A token carries the last four digits, not the account number.
+    bank_account =
+      case param(details, :last4) do
+        nil -> bank_account
+        last4 -> Map.put(bank_account, :last4, last4)
+      end
+
+    BankAccounts.insert(bank_account)
+  end
 
   defp build_bank_account(params) do
     # Additional fields

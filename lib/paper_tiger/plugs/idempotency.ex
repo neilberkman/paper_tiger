@@ -74,7 +74,7 @@ defmodule PaperTiger.Plugs.Idempotency do
 
         conn
         |> assign(:idempotency_key, key)
-        |> register_before_send(&release_on_error(&1, key))
+        |> register_before_send(&settle_reservation(&1, key, fingerprint))
 
       {:cached, response} ->
         Logger.debug("Idempotency: returning cached response for key=#{key}")
@@ -90,17 +90,45 @@ defmodule PaperTiger.Plugs.Idempotency do
     end
   end
 
-  # A handler stores its response only when it succeeds. Without this, a
-  # request that ended in an error kept its key reserved until the key expired,
-  # and every retry got the 409 meant for a concurrent duplicate. Stripe saves
-  # no result for a request that fails validation and replays the saved error
-  # for one that failed later; running the retry again reproduces both.
-  defp release_on_error(%{status: status} = conn, key) when is_integer(status) and status >= 400 do
+  # Settles the key reserved for this request once its response is known, so
+  # the reservation never outlives the request. Left reserved, a key answers
+  # every retry with the 409 meant for a concurrent duplicate until it expires.
+  #
+  # An error releases the key and the retry runs again: Stripe saves no result
+  # for a request that fails validation and replays the saved error for one
+  # that failed later, and running again reproduces both.
+  #
+  # A success is saved for replay, from the JSON object actually sent. Saving
+  # it here rather than in each handler means a replay carries the same object
+  # as the first response, every endpoint is covered, and nothing is
+  # replayable until the request has finished. Every POST route answers 200
+  # with a JSON object; a success with any other kind of body is not saved,
+  # and its key is released so a retry runs again.
+  defp settle_reservation(%{status: status} = conn, key, _fingerprint) when is_integer(status) and status >= 400 do
     PaperTiger.Idempotency.release(key)
     conn
   end
 
-  defp release_on_error(conn, _key), do: conn
+  defp settle_reservation(%{status: status} = conn, key, fingerprint) when status in 200..299 do
+    case decode_json_object(conn.resp_body) do
+      {:ok, response} -> PaperTiger.Idempotency.store(key, response, fingerprint)
+      :error -> PaperTiger.Idempotency.release(key)
+    end
+
+    conn
+  end
+
+  defp settle_reservation(conn, key, _fingerprint) do
+    PaperTiger.Idempotency.release(key)
+    conn
+  end
+
+  defp decode_json_object(body) do
+    case Jason.decode(IO.iodata_to_binary(body || "")) do
+      {:ok, %{} = response} -> {:ok, response}
+      _not_a_json_object -> :error
+    end
+  end
 
   defp send_conflict_response(conn, key) do
     error = PaperTiger.Error.to_json(PaperTiger.Error.idempotency_key_in_use(key))

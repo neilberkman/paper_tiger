@@ -61,7 +61,11 @@ defmodule PaperTiger.Resources.PaymentIntentLifecycleTest do
 
     test "returns a Stripe-shaped error when canceling a succeeded payment intent" do
       pi =
-        request(:post, "/v1/payment_intents", %{"amount" => 2400, "currency" => "usd"})
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 2400,
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
         |> json_response()
 
       assert request(:post, "/v1/payment_intents/#{pi["id"]}/confirm").status == 200

@@ -29,6 +29,16 @@ defmodule PaperTiger.Store do
   - `clear_namespace/1` (for test cleanup)
   - GenServer callbacks
 
+  ## Options
+
+  - `:table` - ETS table name (required)
+  - `:resource` - singular resource name (required)
+  - `:prefix` - ID prefix
+  - `:plural` - plural name, default `"\#{resource}s"`
+  - `:url_path` - list URL, default `"/v1/\#{plural}"`
+  - `:shape` - `{Module, :function}` applied to each item by `insert/1` and
+    `update/1` before it is stored. See `PaperTiger.Shapes`.
+
   ## Namespacing
 
   All data is stored with a composite key `{namespace, id}` where namespace
@@ -44,15 +54,33 @@ defmodule PaperTiger.Store do
     prefix = Keyword.get(opts, :prefix)
     plural = Keyword.get(opts, :plural, "#{resource}s")
     url_path = Keyword.get(opts, :url_path, "/v1/#{plural}")
+    shape = Keyword.get(opts, :shape)
 
     [
       quote_module_setup(table, resource, prefix, plural, url_path),
+      quote_shape(shape),
       quote_read_functions(table, resource, plural, url_path),
       quote_owned_read_function(resource),
       quote_write_functions(resource, plural),
       quote_namespace_functions(table, plural),
       quote_callbacks(table, resource, plural)
     ]
+  end
+
+  # `shape: {Module, :function}` names a function applied to every item on
+  # its way into the store, so what is stored (and so what responses, events
+  # and expansions carry) always has the fields that function derives. The
+  # function must be idempotent: an item is shaped again on each update.
+  defp quote_shape(nil) do
+    quote do
+      defp shape(item), do: item
+    end
+  end
+
+  defp quote_shape({module, function}) do
+    quote do
+      defp shape(item), do: unquote(module).unquote(function)(item)
+    end
   end
 
   defp quote_module_setup(table, resource, prefix, plural, url_path) do
@@ -215,7 +243,7 @@ defmodule PaperTiger.Store do
       @spec insert(map()) :: {:ok, map()}
       def insert(item) when is_map(item) do
         namespace = current_namespace()
-        GenServer.call(__MODULE__, {:insert, namespace, item})
+        GenServer.call(__MODULE__, {:insert, namespace, shape(item)})
       end
 
       @doc """
@@ -227,7 +255,7 @@ defmodule PaperTiger.Store do
       @spec update(map()) :: {:ok, map()}
       def update(item) when is_map(item) do
         namespace = current_namespace()
-        GenServer.call(__MODULE__, {:update, namespace, item})
+        GenServer.call(__MODULE__, {:update, namespace, shape(item)})
       end
 
       @doc """

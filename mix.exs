@@ -2,7 +2,7 @@ defmodule PaperTiger.MixProject do
   @moduledoc false
   use Mix.Project
 
-  @version "1.6.2"
+  @version "1.7.0"
   @url "https://github.com/neilberkman/paper_tiger"
   @maintainers ["Neil Berkman"]
 
@@ -11,7 +11,7 @@ defmodule PaperTiger.MixProject do
       name: "PaperTiger",
       app: :paper_tiger,
       version: @version,
-      elixir: "~> 1.16 or ~> 1.17 or ~> 1.18 or ~> 1.19 or ~> 1.20",
+      elixir: "~> 1.16",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       elixirc_paths: elixirc_paths(Mix.env()),
