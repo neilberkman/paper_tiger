@@ -254,6 +254,34 @@ defmodule PaperTiger.Resources.PaymentMethod do
 
   ## Private Functions
 
+  @payment_method_data_fields ~w(billing_details card metadata type)a
+
+  @doc """
+  Inserts the payment method a `payment_method_data` block describes, as the
+  intent create and confirm endpoints accept in place of `payment_method`.
+  The block arrives string-keyed, so it is read with `param/3`.
+  """
+  @spec create_from_data(map()) :: {:ok, map()} | {:error, :missing_payment_method}
+  def create_from_data(payment_method_data) when is_map(payment_method_data) do
+    if is_binary(param(payment_method_data, :type)) do
+      params =
+        for field <- @payment_method_data_fields,
+            value = param(payment_method_data, field),
+            !is_nil(value),
+            into: %{},
+            do: {field, value}
+
+      params
+      |> build_payment_method()
+      |> Map.put(:us_bank_account, param(payment_method_data, :us_bank_account))
+      |> PaymentMethods.insert()
+    else
+      {:error, :missing_payment_method}
+    end
+  end
+
+  def create_from_data(_payment_method_data), do: {:error, :missing_payment_method}
+
   # Additional fields
   defp build_payment_method(params) do
     %{

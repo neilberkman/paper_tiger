@@ -34,6 +34,7 @@ defmodule PaperTiger.Resources.PaymentIntent do
 
   alias PaperTiger.MandateHelper
   alias PaperTiger.Resources.ConfirmationToken
+  alias PaperTiger.Resources.PaymentMethod
   alias PaperTiger.Search
   alias PaperTiger.Store.PaymentIntents
   alias PaperTiger.Store.PaymentMethods
@@ -146,9 +147,9 @@ defmodule PaperTiger.Resources.PaymentIntent do
     with {:ok, pi} <- PaymentIntents.get(id),
          :ok <- validate_confirmable(pi),
          :ok <- PaperTiger.ReturnUrlHelper.validate(pi, conn.params),
-         {:ok, updated, payment_method, mandate_params} <- prepare_confirmation(pi, conn.params) do
-      updated
-      |> complete_confirmation(payment_method, mandate_params)
+         {:ok, updated, payment_method, mandate_params} <- prepare_confirmation(pi, conn.params),
+         {:ok, confirmed} <- attempt_payment(updated, payment_method, mandate_params) do
+      confirmed
       |> maybe_expand(conn.params)
       |> then(&json_response(conn, 200, &1))
     else
@@ -162,13 +163,15 @@ defmodule PaperTiger.Resources.PaymentIntent do
 
   # `confirm=true` at creation confirms in the same request. The checks that can
   # refuse a confirmation run before the `created` event, and a refusal removes
-  # the PaymentIntent, since Stripe creates nothing when the request fails.
+  # the PaymentIntent, since Stripe creates nothing when the request fails. A
+  # declined payment is not a refusal: the PaymentIntent exists, in
+  # requires_payment_method, as it does after a declined confirm.
   defp confirm_on_create(payment_intent, params) do
     if to_boolean(Map.get(params, :confirm)) do
       with :ok <- PaperTiger.ReturnUrlHelper.validate(payment_intent, params),
            {:ok, updated, payment_method, mandate_params} <- prepare_confirmation(payment_intent, params) do
         emit_created(payment_intent)
-        {:ok, complete_confirmation(updated, payment_method, mandate_params)}
+        attempt_payment(updated, payment_method, mandate_params)
       else
         error ->
           :ok = PaymentIntents.delete(payment_intent.id)
@@ -182,6 +185,51 @@ defmodule PaperTiger.Resources.PaymentIntent do
 
   defp emit_created(payment_intent) do
     :telemetry.execute([:paper_tiger, :payment_intent, :created], %{}, %{object: payment_intent})
+  end
+
+  # A payment method that Stripe's decline test cards stand for fails the
+  # payment. Everything else succeeds.
+  defp attempt_payment(payment_intent, payment_method, mandate_params) do
+    case decline_code(payment_method) do
+      nil -> {:ok, complete_confirmation(payment_intent, payment_method, mandate_params)}
+      decline_code -> fail_payment(payment_intent, payment_method, decline_code)
+    end
+  end
+
+  defp decline_code(nil), do: nil
+
+  defp decline_code(payment_method) do
+    payment_method
+    |> Map.get(:metadata, %{})
+    |> Map.get(:_paper_tiger_decline_code)
+  end
+
+  # A declined payment leaves the PaymentIntent retryable: back in
+  # requires_payment_method with the payment method cleared, the failed charge
+  # as latest_charge, and the decline recorded in last_payment_error.
+  defp fail_payment(payment_intent, payment_method, decline_code) do
+    error = PaperTiger.Error.card_declined(code: decline_code)
+    {:ok, charge} = PaperTiger.ChargeHelper.create_failed_for_payment_intent(payment_intent, error)
+
+    last_payment_error =
+      error
+      |> PaperTiger.Error.to_json()
+      |> Map.fetch!(:error)
+      |> Map.merge(%{charge: charge.id, payment_method: payment_method})
+
+    {:ok, failed} =
+      payment_intent
+      |> Map.merge(%{
+        last_payment_error: last_payment_error,
+        latest_charge: charge.id,
+        payment_method: nil,
+        status: "requires_payment_method"
+      })
+      |> PaymentIntents.update()
+
+    :telemetry.execute([:paper_tiger, :payment_intent, :payment_failed], %{}, %{object: failed})
+
+    {:error, :payment_failed, error, failed}
   end
 
   # Transitions to succeeded (or requires_capture), creates the charge and its
@@ -212,6 +260,27 @@ defmodule PaperTiger.Resources.PaymentIntent do
     :telemetry.execute(event, %{}, %{object: final})
 
     final
+  end
+
+  # Stripe's card error carries the PaymentIntent and the failed charge.
+  defp confirmation_error_response(conn, {:error, :payment_failed, error, payment_intent}) do
+    body =
+      error
+      |> PaperTiger.Error.to_json()
+      |> update_in([:error], &Map.merge(&1, %{charge: payment_intent.latest_charge, payment_intent: payment_intent}))
+
+    json_response(conn, error.status, body)
+  end
+
+  defp confirmation_error_response(conn, {:error, :missing_payment_method}) do
+    error =
+      PaperTiger.Error.invalid_request(
+        "You cannot confirm this PaymentIntent because it's missing a payment method. You can either update " <>
+          "the PaymentIntent with a payment method and then confirm it again, or confirm it again directly " <>
+          "with a payment method or ConfirmationToken."
+      )
+
+    error_response(conn, %{error | code: "payment_intent_unexpected_state"})
   end
 
   defp confirmation_error_response(conn, {:error, :return_url_required}) do
@@ -375,9 +444,35 @@ defmodule PaperTiger.Resources.PaymentIntent do
       |> maybe_replace(:setup_future_usage, params)
       |> maybe_replace(:shipping, params)
 
-    {:ok, payment_method} = fetch_payment_method_for_mandate(payment_intent.payment_method)
-    {:ok, payment_intent, payment_method, params}
+    with {:ok, payment_intent, payment_method} <- resolve_payment_method(payment_intent, params) do
+      {:ok, payment_intent, payment_method, params}
+    end
   end
+
+  # Stripe confirms only with something to charge: `payment_method_data`, a
+  # payment method that exists, or (on older integrations) a `source`, which
+  # is charged without a PaymentMethod object.
+  defp resolve_payment_method(payment_intent, params) do
+    cond do
+      is_map(Map.get(params, :payment_method_data)) ->
+        with {:ok, payment_method} <- PaymentMethod.create_from_data(Map.get(params, :payment_method_data)) do
+          {:ok, Map.put(payment_intent, :payment_method, payment_method.id), payment_method}
+        end
+
+      present?(payment_intent.payment_method) ->
+        with {:ok, payment_method} <- fetch_payment_method(payment_intent.payment_method) do
+          {:ok, payment_intent, payment_method}
+        end
+
+      present?(Map.get(params, :source) || Map.get(payment_intent, :source)) ->
+        {:ok, maybe_replace(payment_intent, :source, params), nil}
+
+      true ->
+        {:error, :missing_payment_method}
+    end
+  end
+
+  defp present?(value), do: is_binary(value) and value != ""
 
   defp maybe_put_from_confirmation_token(payment_intent, field, confirmation_token) do
     case Map.get(confirmation_token, field) do
@@ -394,27 +489,15 @@ defmodule PaperTiger.Resources.PaymentIntent do
     end
   end
 
-  defp fetch_payment_method_for_mandate(nil), do: {:ok, nil}
-
-  defp fetch_payment_method_for_mandate(payment_method_id) when is_binary(payment_method_id) do
-    case PaymentMethods.get(payment_method_id) do
-      {:ok, payment_method} -> {:ok, payment_method}
-      {:error, :not_found} -> load_test_payment_method_for_mandate(payment_method_id)
-    end
-  end
-
-  defp fetch_payment_method_for_mandate(_payment_method), do: {:ok, nil}
-
-  defp load_test_payment_method_for_mandate(payment_method_id) do
-    if payment_method_id in PaperTiger.TestTokens.payment_method_ids() do
-      {:ok, _stats} = PaperTiger.TestTokens.load()
-
-      case PaymentMethods.get(payment_method_id) do
-        {:ok, payment_method} -> {:ok, payment_method}
-        {:error, :not_found} -> {:ok, nil}
-      end
+  defp fetch_payment_method(payment_method_id) do
+    with {:error, :not_found} <- PaymentMethods.get(payment_method_id),
+         true <- payment_method_id in PaperTiger.TestTokens.payment_method_ids(),
+         {:ok, _stats} = PaperTiger.TestTokens.load(),
+         {:ok, payment_method} <- PaymentMethods.get(payment_method_id) do
+      {:ok, payment_method}
     else
-      {:ok, nil}
+      {:ok, payment_method} -> {:ok, payment_method}
+      _not_found -> {:error, :payment_method_not_found, payment_method_id}
     end
   end
 

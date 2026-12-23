@@ -50,6 +50,37 @@ defmodule PaperTiger.ChargeHelper do
   end
 
   @doc """
+  Creates the failed Charge for a PaymentIntent whose payment was declined.
+
+  No money moved, so there is no balance transaction. The caller points the
+  PaymentIntent's `latest_charge` at the result.
+  """
+  @spec create_failed_for_payment_intent(map(), PaperTiger.Error.t()) :: {:ok, map()}
+  def create_failed_for_payment_intent(payment_intent, %PaperTiger.Error{} = error) do
+    {:ok, charge} =
+      payment_intent
+      |> build_charge(false)
+      |> Map.merge(%{
+        failure_code: error.code,
+        failure_message: error.message,
+        outcome: %{
+          network_status: "declined_by_network",
+          reason: error.decline_code,
+          risk_level: "normal",
+          seller_message: "The bank did not return any further details with this decline.",
+          type: "issuer_declined"
+        },
+        paid: false,
+        status: "failed"
+      })
+      |> Charges.insert()
+
+    :telemetry.execute([:paper_tiger, :charge, :failed], %{}, %{object: charge})
+
+    {:ok, charge}
+  end
+
+  @doc """
   Captures an authorized PaymentIntent charge and links the resulting balance transaction.
   """
   @spec capture_payment_intent_charge(map(), integer(), boolean()) :: {:ok, map()} | {:error, :not_found}

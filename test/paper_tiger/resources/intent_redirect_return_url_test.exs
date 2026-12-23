@@ -20,9 +20,11 @@ defmodule PaperTiger.Resources.IntentRedirectReturnUrlTest do
 
   setup :checkout_paper_tiger
 
+  # Like a SetupIntent, a PaymentIntent needs a payment method before it is
+  # confirmable at all.
   defp create_payment_intent(automatic_payment_methods) do
     params =
-      %{"amount" => 1000, "currency" => "usd"}
+      %{"amount" => 1000, "currency" => "usd", "payment_method" => "pm_card_visa"}
       |> put_apm(automatic_payment_methods)
 
     :post
@@ -77,6 +79,7 @@ defmodule PaperTiger.Resources.IntentRedirectReturnUrlTest do
         "amount" => 1000,
         "automatic_payment_methods" => %{"enabled" => "true"},
         "currency" => "usd",
+        "payment_method" => "pm_card_visa",
         "return_url" => "https://example.test/return"
       }
 

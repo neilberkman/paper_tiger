@@ -79,7 +79,8 @@ defmodule PaperTiger.Resources.PaymentIntentConfirmTest do
       pi_conn =
         request(:post, "/v1/payment_intents", %{
           "amount" => 1000,
-          "currency" => "usd"
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
         })
 
       pi_id = json_response(pi_conn)["id"]
@@ -102,6 +103,164 @@ defmodule PaperTiger.Resources.PaymentIntentConfirmTest do
       assert conn.status == 404
       error = json_response(conn)
       assert error["error"]["type"] == "invalid_request_error"
+    end
+  end
+
+  describe "confirming without something to charge" do
+    test "refuses a payment intent that has no payment method" do
+      pi = json_response(request(:post, "/v1/payment_intents", %{"amount" => 1000, "currency" => "usd"}))
+
+      conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm")
+
+      assert conn.status == 400
+      error = json_response(conn)["error"]
+      assert error["code"] == "payment_intent_unexpected_state"
+      assert error["message"] =~ "missing a payment method"
+
+      retrieved = json_response(request(:get, "/v1/payment_intents/#{pi["id"]}"))
+      assert retrieved["status"] == "requires_payment_method"
+      assert json_response(request(:get, "/v1/charges"))["data"] == []
+    end
+
+    test "returns 404 for a payment method that does not exist" do
+      pi =
+        request(:post, "/v1/payment_intents", %{"amount" => 1000, "currency" => "usd", "payment_method" => "pm_missing"})
+        |> json_response()
+
+      conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm")
+
+      assert conn.status == 404
+      assert json_response(conn)["error"]["code"] == "resource_missing"
+      assert json_response(request(:get, "/v1/charges"))["data"] == []
+    end
+
+    test "accepts a payment method passed at confirm time" do
+      pi = json_response(request(:post, "/v1/payment_intents", %{"amount" => 1000, "currency" => "usd"}))
+
+      conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm", %{"payment_method" => "pm_card_visa"})
+
+      assert conn.status == 200
+      assert json_response(conn)["status"] == "succeeded"
+      assert json_response(conn)["payment_method"] == "pm_card_visa"
+    end
+
+    test "creates the payment method from payment_method_data" do
+      pi = json_response(request(:post, "/v1/payment_intents", %{"amount" => 1000, "currency" => "usd"}))
+
+      conn =
+        request(:post, "/v1/payment_intents/#{pi["id"]}/confirm", %{
+          "payment_method_data" => %{"card" => %{"number" => "4242424242424242"}, "type" => "card"}
+        })
+
+      assert conn.status == 200
+      confirmed = json_response(conn)
+      assert confirmed["status"] == "succeeded"
+      assert String.starts_with?(confirmed["payment_method"], "pm_")
+    end
+
+    test "charges a legacy source without a payment method" do
+      pi =
+        request(:post, "/v1/payment_intents", %{"amount" => 1000, "currency" => "usd", "source" => "tok_visa"})
+        |> json_response()
+
+      conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm")
+
+      assert conn.status == 200
+      assert json_response(conn)["status"] == "succeeded"
+    end
+
+    test "refuses confirm=true at creation with no payment method, and creates nothing" do
+      conn = request(:post, "/v1/payment_intents", %{"amount" => 1000, "confirm" => true, "currency" => "usd"})
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["code"] == "payment_intent_unexpected_state"
+      assert json_response(request(:get, "/v1/payment_intents"))["data"] == []
+    end
+  end
+
+  describe "a declined payment" do
+    test "fails the confirmation and leaves the payment intent retryable" do
+      pi =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 4200,
+          "currency" => "usd",
+          "payment_method" => "pm_card_chargeDeclinedInsufficientFunds"
+        })
+        |> json_response()
+
+      conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm")
+
+      assert conn.status == 402
+      error = json_response(conn)["error"]
+      assert error["type"] == "card_error"
+      assert error["code"] == "card_declined"
+      assert error["decline_code"] == "insufficient_funds"
+      assert error["payment_intent"]["id"] == pi["id"]
+      assert error["payment_intent"]["status"] == "requires_payment_method"
+
+      failed = json_response(request(:get, "/v1/payment_intents/#{pi["id"]}"))
+      assert failed["status"] == "requires_payment_method"
+      assert failed["payment_method"] == nil
+      assert failed["amount_received"] == 0
+      assert failed["last_payment_error"]["decline_code"] == "insufficient_funds"
+      assert failed["last_payment_error"]["payment_method"]["id"] == "pm_card_chargeDeclinedInsufficientFunds"
+
+      charge = json_response(request(:get, "/v1/charges/#{failed["latest_charge"]}"))
+      assert charge["id"] == error["charge"]
+      assert charge["status"] == "failed"
+      assert charge["paid"] == false
+      assert charge["captured"] == false
+      assert charge["failure_code"] == "card_declined"
+      assert charge["balance_transaction"] == nil
+      assert charge["outcome"]["reason"] == "insufficient_funds"
+
+      types =
+        request(:get, "/v1/events?limit=100")
+        |> json_response()
+        |> Map.fetch!("data")
+        |> Enum.map(& &1["type"])
+
+      assert "payment_intent.payment_failed" in types
+      assert "charge.failed" in types
+      refute "payment_intent.succeeded" in types
+    end
+
+    test "can be retried with a card that works" do
+      pi =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 4200,
+          "currency" => "usd",
+          "payment_method" => "pm_card_chargeDeclined"
+        })
+        |> json_response()
+
+      assert request(:post, "/v1/payment_intents/#{pi["id"]}/confirm").status == 402
+
+      conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm", %{"payment_method" => "pm_card_visa"})
+
+      assert conn.status == 200
+      retried = json_response(conn)
+      assert retried["status"] == "succeeded"
+      assert retried["amount_received"] == 4200
+      assert String.starts_with?(retried["latest_charge"], "ch_")
+    end
+
+    test "with confirm=true at creation keeps the payment intent" do
+      conn =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 4200,
+          "confirm" => true,
+          "currency" => "usd",
+          "payment_method" => "pm_card_chargeDeclined"
+        })
+
+      assert conn.status == 402
+      error = json_response(conn)["error"]
+      assert error["decline_code"] == "generic_decline"
+
+      assert [payment_intent] = json_response(request(:get, "/v1/payment_intents"))["data"]
+      assert payment_intent["id"] == error["payment_intent"]["id"]
+      assert payment_intent["status"] == "requires_payment_method"
     end
   end
 

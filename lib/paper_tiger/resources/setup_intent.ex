@@ -33,6 +33,7 @@ defmodule PaperTiger.Resources.SetupIntent do
 
   alias PaperTiger.MandateHelper
   alias PaperTiger.Resources.ConfirmationToken
+  alias PaperTiger.Resources.PaymentMethod
   alias PaperTiger.Store.PaymentMethods
   alias PaperTiger.Store.SetupAttempts
   alias PaperTiger.Store.SetupIntents
@@ -396,7 +397,7 @@ defmodule PaperTiger.Resources.SetupIntent do
         end
 
       is_map(Map.get(params, :payment_method_data)) ->
-        create_payment_method_from_data(Map.get(params, :payment_method_data))
+        PaymentMethod.create_from_data(Map.get(params, :payment_method_data))
 
       payment_method_id = Map.get(params, :payment_method) || setup_intent.payment_method ->
         fetch_payment_method(payment_method_id)
@@ -425,30 +426,6 @@ defmodule PaperTiger.Resources.SetupIntent do
       end
     else
       {:error, :payment_method_not_found, payment_method_id}
-    end
-  end
-
-  # `param/3` because a JSON body leaves this nested map string-keyed.
-  defp create_payment_method_from_data(payment_method_data) do
-    type = param(payment_method_data, :type)
-
-    if is_binary(type) do
-      payment_method = %{
-        billing_details: param(payment_method_data, :billing_details),
-        card: param(payment_method_data, :card),
-        created: PaperTiger.now(),
-        customer: nil,
-        id: generate_id("pm"),
-        livemode: false,
-        metadata: param(payment_method_data, :metadata, %{}),
-        object: "payment_method",
-        type: type,
-        us_bank_account: param(payment_method_data, :us_bank_account)
-      }
-
-      PaymentMethods.insert(payment_method)
-    else
-      {:error, :missing_payment_method}
     end
   end
 

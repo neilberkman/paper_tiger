@@ -27,6 +27,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Confirming a PaymentIntent now needs something to charge, as it does on
+  Stripe. This applies to `POST /v1/payment_intents/:id/confirm` and to
+  `confirm=true` on create. **Suites that confirmed a PaymentIntent with no
+  payment method must now pass one**, for example `pm_card_visa`.
+  - With no `payment_method`, `payment_method_data`, `confirmation_token` or
+    legacy `source`, the confirmation returns 400
+    `payment_intent_unexpected_state`. It previously succeeded and created a
+    charge.
+  - A `payment_method` that does not exist returns 404. It previously
+    succeeded.
+  - The decline test cards (`pm_card_chargeDeclined`,
+    `pm_card_chargeDeclinedInsufficientFunds` and the rest) now decline: the
+    response is a 402 card error carrying the PaymentIntent, which returns to
+    `requires_payment_method` with `last_payment_error` set and a failed
+    Charge as `latest_charge`. `payment_intent.payment_failed` and
+    `charge.failed` are emitted. They previously succeeded.
+  - `payment_method_data` is accepted on confirm and on create with
+    `confirm=true`, and creates the payment method.
 - CI now covers every Elixir version `mix.exs` declares. Elixir 1.17.3 joins
   the main matrix, and the hackney 1.x smoke test also runs on Elixir 1.16.3
   with OTP 26, the only place 1.16 can run: the suite's test-only hackney 4.x
