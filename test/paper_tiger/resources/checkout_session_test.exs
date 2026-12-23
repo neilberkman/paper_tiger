@@ -475,6 +475,48 @@ defmodule PaperTiger.Resources.CheckoutSessionTest do
       assert seti["customer"] == customer_id
     end
 
+    test "a setup mode session pays the open first invoice of an incomplete subscription" do
+      customer = json_response(request(:post, "/v1/customers", %{"email" => "setup-then-pay@example.com"}))
+      product = json_response(request(:post, "/v1/products", %{"name" => "Setup Then Pay"}))
+
+      price =
+        request(:post, "/v1/prices", %{
+          "currency" => "usd",
+          "product" => product["id"],
+          "recurring" => %{"interval" => "month"},
+          "unit_amount" => 2500
+        })
+        |> json_response()
+
+      subscription =
+        request(:post, "/v1/subscriptions", %{"customer" => customer["id"], "items" => [%{"price" => price["id"]}]})
+        |> json_response()
+
+      assert subscription["status"] == "incomplete"
+
+      session =
+        request(:post, "/v1/checkout/sessions", %{
+          "cancel_url" => "https://example.com/cancel",
+          "customer" => customer["id"],
+          "mode" => "setup",
+          "success_url" => "https://example.com/success"
+        })
+        |> json_response()
+
+      assert request(:post, "/_test/checkout/sessions/#{session["id"]}/complete").status == 200
+
+      activated = json_response(request(:get, "/v1/subscriptions/#{subscription["id"]}"))
+      assert activated["status"] == "active"
+      assert activated["latest_invoice"] == subscription["latest_invoice"]
+
+      invoice = json_response(request(:get, "/v1/invoices/#{subscription["latest_invoice"]}"))
+      assert invoice["status"] == "paid"
+      assert invoice["amount_paid"] == 2500
+      assert String.starts_with?(invoice["charge"], "ch_")
+
+      assert [_only_invoice] = json_response(request(:get, "/v1/invoices?subscription=#{subscription["id"]}"))["data"]
+    end
+
     test "returns error when completing already completed session" do
       params = %{
         "cancel_url" => "https://example.com/cancel",

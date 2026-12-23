@@ -98,10 +98,12 @@ defmodule PaperTiger.Plugs.Idempotency do
   # for a request that fails validation and replays the saved error for one
   # that failed later, and running again reproduces both.
   #
-  # A success is saved for replay, from the body actually sent. Saving it here
-  # rather than in each handler means a replay is byte-for-byte the first
-  # response, every endpoint is covered, and nothing is replayable until the
-  # request has finished.
+  # A success is saved for replay, from the JSON object actually sent. Saving
+  # it here rather than in each handler means a replay carries the same object
+  # as the first response, every endpoint is covered, and nothing is
+  # replayable until the request has finished. Every POST route answers 200
+  # with a JSON object; a success with any other kind of body is not saved,
+  # and its key is released so a retry runs again.
   defp settle_reservation(%{status: status} = conn, key, _fingerprint) when is_integer(status) and status >= 400 do
     PaperTiger.Idempotency.release(key)
     conn

@@ -84,11 +84,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `unpaid`, otherwise paid, and marked `paid_out_of_band` when there was
     nothing to charge. A trial, an amount of 0 and `send_invoice` are decided
     first, as above.
-  - Paying that invoice later brings the rest along. Confirming the invoice's
-    PaymentIntent marks the invoice paid; `POST /v1/invoices/:id/pay` marks the
-    PaymentIntent succeeded and records a Charge, unless `paid_out_of_band` is
-    set. Either way a subscription that was `incomplete`, `past_due` or
-    `unpaid` becomes `active`, with a `customer.subscription.updated` event.
+  - Paying that invoice later brings the rest along. Confirming or capturing
+    the invoice's PaymentIntent credits the invoice with what was collected;
+    `POST /v1/invoices/:id/pay` marks the PaymentIntent succeeded and records
+    a Charge, unless `paid_out_of_band` is set. Once the invoice is paid in
+    full, a subscription that was `incomplete`, `past_due` or `unpaid`
+    becomes `active`, with a `customer.subscription.updated` event.
+- `POST /v1/invoices/:id/pay` refuses an invoice that is already paid, with
+  400 `invoice_already_paid`, and one that is void. It previously marked the
+  invoice paid again and emitted `invoice.paid` again.
 - Confirming a PaymentIntent now needs something to charge, as it does on
   Stripe. This applies to `POST /v1/payment_intents/:id/confirm` and to
   `confirm=true` on create. **Suites that confirmed a PaymentIntent with no
@@ -137,12 +141,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subscription has none, so every renewal failed with `no_price_or_plan`,
   and it crashed on one whose items had been updated. It now reads the
   items from their store and bills each item's price times its quantity.
+- The billing engine records a renewal invoice as the subscription's
+  `latest_invoice`, and no longer retries the invoice issued at creation as
+  if it were a renewal. Paying a renewal invoice it could not collect moves
+  the subscription into its next period; the engine used to find that period
+  still due and bill it a second time.
+- Completing a setup-mode Checkout Session for a customer with an incomplete
+  subscription pays that subscription's open invoice. It created a second
+  invoice, for 0, and left the real one unpaid.
 - `POST /v1/subscriptions/:id` with `items` no longer replaces the stored
   subscription's items list with the raw request list.
-- An idempotent replay is now the first response exactly. Handlers saved the
-  object part way through the request, so a replayed subscription had no
-  items and none of the request's expansions. The response is now saved once,
-  from the body that was sent.
+- An idempotent replay now carries the same object as the first response.
+  Handlers saved the object part way through the request, so a replayed
+  subscription had no items and none of the request's expansions. The
+  response is now saved once, from the JSON object that was sent.
 - A successful request to an endpoint that did not save its response, such as
   `POST /v1/payment_intents/:id/confirm`, no longer leaves its
   `Idempotency-Key` reserved. A retry under the same key previously returned

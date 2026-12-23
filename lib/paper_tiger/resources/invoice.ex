@@ -407,13 +407,19 @@ defmodule PaperTiger.Resources.Invoice do
   @spec pay(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
   def pay(conn, id) do
     with {:ok, invoice} <- Invoices.get(id),
+         :ok <- validate_payable(invoice),
          :ok <- check_payment_chaos(invoice.customer) do
       paid = mark_invoice_paid(invoice)
       {:ok, paid} = Invoices.update(paid)
 
       # Settles the invoice's PaymentIntent and moves an incomplete
       # subscription to active.
-      paid = PaperTiger.InvoicePayment.invoice_paid(paid, paid_out_of_band: paid_out_of_band?(conn.params))
+      paid =
+        PaperTiger.InvoicePayment.invoice_paid(paid,
+          paid_out_of_band: paid_out_of_band?(conn.params),
+          payment_method: to_string_or_nil(Map.get(conn.params, :payment_method))
+        )
+
       paid_with_lines = load_invoice_lines(paid)
       :telemetry.execute([:paper_tiger, :invoice, :paid], %{}, %{object: paid_with_lines})
       :telemetry.execute([:paper_tiger, :invoice, :payment_succeeded], %{}, %{object: paid_with_lines})
@@ -424,6 +430,13 @@ defmodule PaperTiger.Resources.Invoice do
     else
       {:error, :not_found} ->
         error_response(conn, PaperTiger.Error.not_found("invoice", id))
+
+      {:error, :already_paid} ->
+        error = PaperTiger.Error.invalid_request("Invoice is already paid")
+        error_response(conn, %{error | code: "invoice_already_paid"})
+
+      {:error, :void} ->
+        error_response(conn, PaperTiger.Error.invalid_request("This invoice has been voided and cannot be paid."))
 
       {:error, {:payment_failed, decline_code}} ->
         with {:ok, invoice} <- Invoices.get(id) do
@@ -437,6 +450,11 @@ defmodule PaperTiger.Resources.Invoice do
   end
 
   defp paid_out_of_band?(params), do: to_boolean(Map.get(params, :paid_out_of_band))
+
+  # Paying a paid invoice again collected nothing and announced a payment.
+  defp validate_payable(%{status: "paid"}), do: {:error, :already_paid}
+  defp validate_payable(%{status: "void"}), do: {:error, :void}
+  defp validate_payable(_invoice), do: :ok
 
   defp check_payment_chaos(customer_id) do
     case ChaosCoordinator.should_payment_fail?(customer_id) do
@@ -1069,13 +1087,14 @@ defmodule PaperTiger.Resources.Invoice do
     price_id = sub_item[:price] || sub_item.price
     price_id = if is_map(price_id), do: price_id[:id] || price_id["id"], else: price_id
     quantity = sub_item[:quantity] || sub_item["quantity"] || 1
+    id = sub_item[:id]
 
     case Prices.get_or_plan(to_string(price_id)) do
       {:ok, price} ->
-        %{price_id: price.id, product: price.product, quantity: quantity, unit_amount: price.unit_amount}
+        %{id: id, price_id: price.id, product: price.product, quantity: quantity, unit_amount: price.unit_amount}
 
       _ ->
-        %{price_id: to_string(price_id), product: nil, quantity: quantity, unit_amount: 0}
+        %{id: id, price_id: to_string(price_id), product: nil, quantity: quantity, unit_amount: 0}
     end
   end
 
@@ -1148,9 +1167,12 @@ defmodule PaperTiger.Resources.Invoice do
           description: "#{item.quantity} x (#{item.price_id})",
           id: generate_id("il"),
           object: "line_item",
+          period: preview_line_period(subscription, now),
           price: %{id: item.price_id, product: item.product, unit_amount: item.unit_amount},
           proration: false,
           quantity: item.quantity,
+          subscription: subscription[:id],
+          subscription_item: Map.get(item, :id),
           type: "subscription"
         }
       end)
@@ -1184,6 +1206,14 @@ defmodule PaperTiger.Resources.Invoice do
       subtotal: total,
       total: total
     }
+  end
+
+  # A previewed line bills the period that follows the subscription's current one.
+  defp preview_line_period(subscription, now) do
+    period_start = subscription[:current_period_end] || now
+    current_start = subscription[:current_period_start] || period_start - 30 * 86_400
+
+    %{end: period_start + max(period_start - current_start, 86_400), start: period_start}
   end
 
   defp merge_preview_items(subscription_id, proposed_items) do
@@ -1316,9 +1346,12 @@ defmodule PaperTiger.Resources.Invoice do
           description: "#{item.quantity} x (#{item.price_id})",
           id: generate_id("il"),
           object: "line_item",
+          period: preview_line_period(subscription, now),
           price: %{id: item.price_id, product: item.product, unit_amount: item.unit_amount},
           proration: false,
           quantity: item.quantity,
+          subscription: subscription[:id],
+          subscription_item: Map.get(item, :id),
           type: "subscription"
         }
       end)

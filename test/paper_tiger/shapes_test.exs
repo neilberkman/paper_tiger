@@ -271,7 +271,14 @@ defmodule PaperTiger.ShapesTest do
       assert line["object"] == "line_item"
       assert line["subtotal"] == line["amount"]
       assert line["pricing"]["price_details"]["price"] == price["id"]
-      assert Map.has_key?(line["period"], "start")
+
+      # It bills the subscription's item, for the period after the current one.
+      [item] = subscription["items"]["data"]
+      assert line["parent"]["type"] == "subscription_item_details"
+      assert line["parent"]["subscription_item_details"]["subscription_item"] == item["id"]
+      assert line["parent"]["subscription_item_details"]["subscription"] == subscription["id"]
+      assert line["period"]["start"] == subscription["current_period_end"]
+      assert line["period"]["end"] > line["period"]["start"]
     end
   end
 

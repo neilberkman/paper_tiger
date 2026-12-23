@@ -192,6 +192,35 @@ defmodule PaperTiger.Resources.PaymentIntentConfirmTest do
       assert json_response(request(:get, "/v1/charges"))["data"] == []
     end
 
+    test "refuses a confirmation token whose payment method is another customer's, and keeps the token usable" do
+      owner = json_response(request(:post, "/v1/customers", %{"email" => "token-owner@example.com"}))
+      payer = json_response(request(:post, "/v1/customers", %{"email" => "token-payer@example.com"}))
+
+      payment_method = json_response(request(:post, "/v1/payment_methods", %{"type" => "card"}))
+      request(:post, "/v1/payment_methods/#{payment_method["id"]}/attach", %{"customer" => owner["id"]})
+
+      token =
+        request(:post, "/v1/test_helpers/confirmation_tokens", %{"payment_method" => payment_method["id"]})
+        |> json_response()
+
+      create = fn customer ->
+        request(:post, "/v1/payment_intents", %{"amount" => 1000, "currency" => "usd", "customer" => customer["id"]})
+        |> json_response()
+      end
+
+      theirs = create.(payer)
+      refused = request(:post, "/v1/payment_intents/#{theirs["id"]}/confirm", %{"confirmation_token" => token["id"]})
+
+      assert refused.status == 400
+      assert json_response(refused)["error"]["message"] =~ "must be attached to the customer"
+
+      own = create.(owner)
+      accepted = request(:post, "/v1/payment_intents/#{own["id"]}/confirm", %{"confirmation_token" => token["id"]})
+
+      assert accepted.status == 200
+      assert json_response(accepted)["status"] == "succeeded"
+    end
+
     test "returns 404 for a legacy source that does not exist" do
       pi =
         request(:post, "/v1/payment_intents", %{"amount" => 1000, "currency" => "usd", "source" => "src_missing"})

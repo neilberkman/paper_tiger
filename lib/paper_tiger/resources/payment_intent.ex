@@ -407,6 +407,7 @@ defmodule PaperTiger.Resources.PaymentIntent do
 
       if captured.status == "succeeded" do
         :telemetry.execute([:paper_tiger, :payment_intent, :succeeded], %{}, %{object: captured})
+        PaperTiger.InvoicePayment.payment_intent_succeeded(captured)
       end
 
       captured
@@ -444,7 +445,11 @@ defmodule PaperTiger.Resources.PaymentIntent do
   defp prepare_confirmation(payment_intent, %{confirmation_token: confirmation_token_id} = params)
        when is_binary(confirmation_token_id) do
     with {:ok, payment_method, confirmation_token} <-
-           ConfirmationToken.consume(confirmation_token_id, :payment_intent, payment_intent.id) do
+           ConfirmationToken.consume(confirmation_token_id, :payment_intent, payment_intent.id),
+         :ok <-
+           payment_method
+           |> validate_owner(Map.get(payment_intent, :customer))
+           |> release_token_on_error(confirmation_token_id, payment_intent.id) do
       payment_intent =
         payment_intent
         |> Map.put(:payment_method, payment_method.id)
@@ -498,6 +503,15 @@ defmodule PaperTiger.Resources.PaymentIntent do
   end
 
   defp present?(value), do: is_binary(value) and value != ""
+
+  # The token is consumed before its payment method can be checked, so a
+  # refusal hands it back.
+  defp release_token_on_error(:ok, _confirmation_token_id, _payment_intent_id), do: :ok
+
+  defp release_token_on_error(refused, confirmation_token_id, payment_intent_id) do
+    ConfirmationToken.release(confirmation_token_id, :payment_intent, payment_intent_id)
+    refused
+  end
 
   defp maybe_put_from_confirmation_token(payment_intent, field, confirmation_token) do
     case Map.get(confirmation_token, field) do

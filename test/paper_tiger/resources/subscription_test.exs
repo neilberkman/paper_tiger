@@ -2544,6 +2544,102 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       assert json_response(request(:get, "/v1/subscriptions/#{declined["id"]}", %{}))["status"] == "active"
     end
 
+    test "paying emits the payment intent's event with its charge, and counts the attempt", %{
+      customer: customer,
+      invoice: invoice
+    } do
+      capture_events(customer["id"])
+
+      paid = json_response(request(:post, "/v1/invoices/#{invoice["id"]}/pay", %{"payment_method" => "pm_card_visa"}))
+
+      assert paid["attempted"] == true
+      assert paid["attempt_count"] == 1
+
+      events = captured_events()
+      names = Enum.map(events, &elem(&1, 0))
+      assert names == ["charge.succeeded", "payment_intent.succeeded", "invoice.paid", "invoice.payment_succeeded"]
+
+      {_name, succeeded, _invoice_then} = List.keyfind(events, "payment_intent.succeeded", 0)
+      assert succeeded.latest_charge == paid["charge"]
+      assert succeeded.payment_method == "pm_card_visa"
+    end
+
+    test "an invoice that is already paid cannot be paid again", %{invoice: invoice} do
+      assert request(:post, "/v1/invoices/#{invoice["id"]}/pay", %{}).status == 200
+
+      again = request(:post, "/v1/invoices/#{invoice["id"]}/pay", %{})
+
+      assert again.status == 400
+      assert json_response(again)["error"]["code"] == "invoice_already_paid"
+      assert length(json_response(request(:get, "/v1/charges", %{}))["data"]) == 1
+      assert Enum.count(event_types(), &(&1 == "invoice.paid")) == 1
+    end
+
+    test "paying after its payment intent was canceled charges a new one", %{
+      invoice: invoice,
+      subscription: subscription
+    } do
+      assert request(:post, "/v1/payment_intents/#{invoice["payment_intent"]}/cancel", %{}).status == 200
+
+      paid = json_response(request(:post, "/v1/invoices/#{invoice["id"]}/pay", %{}))
+
+      assert paid["status"] == "paid"
+      refute paid["payment_intent"] == invoice["payment_intent"]
+
+      replacement = json_response(request(:get, "/v1/payment_intents/#{paid["payment_intent"]}", %{}))
+      assert replacement["status"] == "succeeded"
+      assert replacement["latest_charge"] == paid["charge"]
+
+      canceled = json_response(request(:get, "/v1/payment_intents/#{invoice["payment_intent"]}", %{}))
+      assert canceled["status"] == "canceled"
+      assert json_response(request(:get, "/v1/subscriptions/#{subscription["id"]}", %{}))["status"] == "active"
+    end
+
+    test "capturing its payment intent pays the invoice", %{invoice: invoice, subscription: subscription} do
+      payment_intent = invoice["payment_intent"]
+      assert request(:post, "/v1/payment_intents/#{payment_intent}", %{"capture_method" => "manual"}).status == 200
+
+      confirmed =
+        request(:post, "/v1/payment_intents/#{payment_intent}/confirm", %{"payment_method" => "pm_card_visa"})
+        |> json_response()
+
+      assert confirmed["status"] == "requires_capture"
+      assert json_response(request(:get, "/v1/invoices/#{invoice["id"]}", %{}))["status"] == "open"
+      assert json_response(request(:get, "/v1/subscriptions/#{subscription["id"]}", %{}))["status"] == "incomplete"
+
+      assert request(:post, "/v1/payment_intents/#{payment_intent}/capture", %{}).status == 200
+
+      assert json_response(request(:get, "/v1/invoices/#{invoice["id"]}", %{}))["status"] == "paid"
+      assert json_response(request(:get, "/v1/subscriptions/#{subscription["id"]}", %{}))["status"] == "active"
+    end
+
+    test "a payment intent for less than the invoice pays only that much", %{
+      customer: customer,
+      invoice: invoice,
+      subscription: subscription
+    } do
+      small =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => "100",
+          "currency" => "usd",
+          "customer" => customer["id"],
+          "payment_method" => "pm_card_visa"
+        })
+        |> json_response()
+
+      attach = request(:post, "/v1/invoices/#{invoice["id"]}/attach_payment", %{"payment_intent" => small["id"]})
+      assert attach.status == 200
+
+      assert request(:post, "/v1/payment_intents/#{small["id"]}/confirm", %{}).status == 200
+
+      partly = json_response(request(:get, "/v1/invoices/#{invoice["id"]}", %{}))
+      assert partly["status"] == "open"
+      assert partly["amount_paid"] == 100
+      assert partly["amount_remaining"] == 2900
+      assert json_response(request(:get, "/v1/subscriptions/#{subscription["id"]}", %{}))["status"] == "incomplete"
+      refute "invoice.paid" in event_types()
+    end
+
     test "a payment intent with no invoice changes no subscription", %{subscription: subscription} do
       conn =
         request(:post, "/v1/payment_intents", %{

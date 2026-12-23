@@ -235,6 +235,8 @@ defmodule PaperTiger.BillingEngine do
     with {:ok, customer} <- Customers.get(customer_id),
          {:ok, amount, currency} <- get_subscription_amount(subscription),
          {:ok, invoice} <- get_or_create_invoice(subscription, customer, amount, currency),
+         # Later steps write this map back, so it has to carry the invoice too.
+         subscription = Map.put(subscription, :latest_invoice, invoice.id),
          {:ok, payment_result} <- attempt_payment(invoice, customer, state) do
       case payment_result do
         :succeeded ->
@@ -259,16 +261,25 @@ defmodule PaperTiger.BillingEngine do
         {:ok, existing_invoice}
 
       :not_found ->
-        create_subscription_invoice(subscription, customer, amount, currency)
+        with {:ok, invoice} <- create_subscription_invoice(subscription, customer, amount, currency) do
+          # The renewal invoice is now the subscription's latest, which is what
+          # ties a later payment of it back to the subscription.
+          {:ok, _subscription} = subscription |> Map.put(:latest_invoice, invoice.id) |> Subscriptions.update()
+          {:ok, invoice}
+        end
     end
   end
 
   defp find_open_invoice_for_subscription(subscription_id) do
     %{data: invoices} = Invoices.list(%{limit: 100})
 
+    # An open invoice from an earlier failed renewal is retried. The invoice
+    # issued when the subscription was created is not a renewal, even if it
+    # is still open (a send_invoice subscription's is).
     case Enum.find(invoices, fn inv ->
            (inv[:subscription] == subscription_id or inv["subscription"] == subscription_id) and
-             (inv[:status] == "open" or inv["status"] == "open")
+             (inv[:status] == "open" or inv["status"] == "open") and
+             inv[:billing_reason] != "subscription_create"
          end) do
       nil -> :not_found
       invoice -> {:ok, invoice}
@@ -539,6 +550,13 @@ defmodule PaperTiger.BillingEngine do
       mark_subscription_past_due(subscription)
     end
   end
+
+  @doc """
+  Moves a subscription into its next billing period, as a collected renewal
+  does, and emits `customer.subscription.updated`.
+  """
+  @spec advance_period(map()) :: :ok
+  def advance_period(subscription), do: advance_subscription_period(subscription)
 
   defp advance_subscription_period(subscription) do
     {interval, interval_count} = get_billing_interval(subscription)
