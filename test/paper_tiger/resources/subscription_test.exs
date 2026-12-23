@@ -1591,6 +1591,7 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       invoice = json_response(inv_conn)
       assert updated["status"] == "past_due"
       assert invoice["status"] == "open"
+      assert String.starts_with?(invoice["number"], "inv_")
       assert invoice["paid"] == false
       assert invoice["amount_due"] > 0
       assert invoice["amount_paid"] == 0
@@ -1630,6 +1631,8 @@ defmodule PaperTiger.Resources.SubscriptionTest do
       assert inv_conn.status == 200
       invoice = json_response(inv_conn)
       assert invoice["status"] == "draft"
+      # A draft has no number until it is finalized.
+      assert invoice["number"] == nil
       assert invoice["subscription"] == sub["id"]
 
       lines = invoice["lines"]["data"]

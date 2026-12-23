@@ -104,4 +104,129 @@ defmodule PaperTiger.Resources.PaymentIntentConfirmTest do
       assert error["error"]["type"] == "invalid_request_error"
     end
   end
+
+  describe "POST /v1/payment_intents with confirm=true" do
+    test "confirms in the same request and creates the charge" do
+      conn =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 5000,
+          "confirm" => true,
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
+
+      assert conn.status == 200
+      pi = json_response(conn)
+      assert pi["status"] == "succeeded"
+      assert pi["amount_received"] == 5000
+      assert String.starts_with?(pi["latest_charge"], "ch_")
+
+      charge = json_response(request(:get, "/v1/charges/#{pi["latest_charge"]}"))
+      assert charge["payment_intent"] == pi["id"]
+      assert charge["amount"] == 5000
+      assert charge["captured"] == true
+    end
+
+    test "accepts the string form that form-encoded SDK requests send" do
+      conn =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 1200,
+          "confirm" => "true",
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
+
+      assert conn.status == 200
+      assert json_response(conn)["status"] == "succeeded"
+    end
+
+    test "leaves the intent unconfirmed when confirm is false" do
+      conn =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 1200,
+          "confirm" => "false",
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
+
+      assert conn.status == 200
+      pi = json_response(conn)
+      assert pi["status"] == "requires_confirmation"
+      assert pi["latest_charge"] == nil
+    end
+
+    test "stops at requires_capture for capture_method=manual" do
+      conn =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 3000,
+          "capture_method" => "manual",
+          "confirm" => true,
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
+
+      assert conn.status == 200
+      pi = json_response(conn)
+      assert pi["status"] == "requires_capture"
+      assert pi["amount_capturable"] == 3000
+      assert pi["amount_received"] == 0
+    end
+
+    test "emits payment_intent.created before payment_intent.succeeded" do
+      handler_id = "confirm-on-create-order-#{System.unique_integer([:positive])}"
+
+      :ok =
+        :telemetry.attach_many(
+          handler_id,
+          [[:paper_tiger, :payment_intent, :created], [:paper_tiger, :payment_intent, :succeeded]],
+          &__MODULE__.forward_event/4,
+          self()
+        )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      conn =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 700,
+          "confirm" => true,
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
+
+      assert received_events(json_response(conn)["id"]) == [:created, :succeeded]
+    end
+
+    test "a refused confirmation creates no payment intent" do
+      conn =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 900,
+          "automatic_payment_methods" => %{"enabled" => true},
+          "confirm" => true,
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["param"] == "return_url"
+
+      assert json_response(request(:get, "/v1/payment_intents"))["data"] == []
+      assert json_response(request(:get, "/v1/events?limit=100"))["data"] == []
+    end
+  end
+
+  @doc false
+  def forward_event([:paper_tiger, :payment_intent, name], _measurements, %{object: object}, test_pid) do
+    send(test_pid, {:payment_intent_event, name, object.id})
+  end
+
+  # Telemetry handlers are global, so events from concurrently running tests
+  # arrive here too; keep only this test's payment intent, in arrival order.
+  defp received_events(payment_intent_id, received \\ []) do
+    receive do
+      {:payment_intent_event, name, ^payment_intent_id} -> received_events(payment_intent_id, [name | received])
+      {:payment_intent_event, _name, _other_id} -> received_events(payment_intent_id, received)
+    after
+      0 -> Enum.reverse(received)
+    end
+  end
 end

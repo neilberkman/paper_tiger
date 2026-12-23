@@ -37,15 +37,14 @@ defmodule PaperTiger.Resources.Coupon do
 
   ## Required Parameters
 
-  - id - Coupon code (e.g., "SUMMER20")
-  - duration - "forever", "once", or "repeating"
-
   One of:
   - percent_off - Percentage discount (e.g., 20 for 20% off)
   - amount_off - Amount discount in cents (requires currency)
 
   ## Optional Parameters
 
+  - id - Coupon code (e.g., "SUMMER20"); generated when omitted
+  - duration - "forever", "once", or "repeating" (default "once")
   - currency - Three-letter ISO currency code (required if amount_off)
   - duration_in_months - Number of months (required if duration="repeating")
   - metadata - Key-value metadata
@@ -54,8 +53,7 @@ defmodule PaperTiger.Resources.Coupon do
   """
   @spec create(Plug.Conn.t()) :: Plug.Conn.t()
   def create(conn) do
-    with {:ok, _params} <- validate_params(conn.params, [:id, :duration]),
-         {:ok, _params} <- validate_discount(conn.params),
+    with {:ok, _params} <- validate_discount(conn.params),
          {:ok, _params} <- validate_coupon_duration(conn.params),
          coupon = build_coupon(conn.params),
          {:ok, coupon} <- Coupons.insert(coupon) do
@@ -65,9 +63,6 @@ defmodule PaperTiger.Resources.Coupon do
       |> maybe_expand(conn.params)
       |> then(&json_response(conn, 200, &1))
     else
-      {:error, :invalid_params, field} ->
-        missing_param_response(conn, field)
-
       {:error, :invalid_discount} ->
         error_response(
           conn,
@@ -147,9 +142,9 @@ defmodule PaperTiger.Resources.Coupon do
       amount_off: get_integer_or_nil(params, :amount_off),
       created: PaperTiger.now(),
       currency: Map.get(params, :currency),
-      duration: Map.get(params, :duration),
+      duration: Map.get(params, :duration) || "once",
       duration_in_months: get_integer_or_nil(params, :duration_in_months),
-      id: Map.get(params, :id),
+      id: coupon_id(params),
       livemode: false,
       max_redemptions: get_integer_or_nil(params, :max_redemptions),
       metadata: Map.get(params, :metadata, %{}),
@@ -159,6 +154,15 @@ defmodule PaperTiger.Resources.Coupon do
       redeem_by: get_integer_or_nil(params, :redeem_by),
       valid: true
     }
+  end
+
+  @generated_id_alphabet ~c"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+  # Stripe generates an unprefixed 8-character code when `id` is omitted.
+  defp coupon_id(%{id: id}) when is_binary(id) and id != "", do: id
+
+  defp coupon_id(_params) do
+    for _ <- 1..8, into: "", do: <<Enum.random(@generated_id_alphabet)>>
   end
 
   # Like get_integer but returns nil instead of 0 for missing values

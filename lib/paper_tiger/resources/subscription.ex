@@ -42,6 +42,7 @@ defmodule PaperTiger.Resources.Subscription do
   alias PaperTiger.AutomaticTax
   alias PaperTiger.Discounts
   alias PaperTiger.Proration
+  alias PaperTiger.Resources.Price
   alias PaperTiger.Search
   alias PaperTiger.Store.Customers
   alias PaperTiger.Store.InvoiceItems
@@ -64,7 +65,8 @@ defmodule PaperTiger.Resources.Subscription do
   ## Required Parameters
 
   - customer - Customer ID
-  - items - Array of subscription items (each with price and quantity)
+  - items - Array of subscription items (each with quantity and either price
+    or price_data, which defines the price in place of referencing one)
 
   ## Optional Parameters
 
@@ -81,11 +83,17 @@ defmodule PaperTiger.Resources.Subscription do
          customer_id = Map.get(conn.params, :customer),
          :ok <- validate_customer_exists(customer_id),
          items = Map.get(conn.params, :items),
+         :ok <- validate_inline_prices(items),
          :ok <- validate_prices_exist(items),
+         # Built before the inline prices are inserted: a custom id without the
+         # "sub_" prefix raises here, and must not leave a price behind.
          subscription = build_subscription(conn.params),
+         {items, inline_prices} = insert_inline_prices(items),
+         params = Map.put(conn.params, :items, items),
          {:ok, subscription} <- Subscriptions.insert(subscription),
          :ok <- create_subscription_items(subscription.id, items) do
-      subscription = maybe_create_initial_invoice(subscription, conn.params, items)
+      emit_inline_prices_created(inline_prices)
+      subscription = maybe_create_initial_invoice(subscription, params, items)
       maybe_store_idempotency(conn, subscription)
 
       subscription_with_items = load_subscription_items(subscription)
@@ -100,6 +108,9 @@ defmodule PaperTiger.Resources.Subscription do
 
       {:error, :customer_not_found, customer_id} ->
         error_response(conn, PaperTiger.Error.not_found("customer", customer_id))
+
+      {:error, %PaperTiger.Error{} = error} ->
+        error_response(conn, error)
 
       {:error, :price_not_found, price_id, index} ->
         error = %PaperTiger.Error{
@@ -148,14 +159,25 @@ defmodule PaperTiger.Resources.Subscription do
   def update(conn, id) do
     with {:ok, existing} <- Subscriptions.get(id),
          existing_items = SubscriptionItems.find_by(:subscription, id),
-         {:ok, item_operations} <-
-           prepare_subscription_item_updates(id, existing_items, Map.get(conn.params, :items)),
+         :ok <- validate_inline_prices(Map.get(conn.params, :items)),
+         # Everything that reads the other params runs before the inline prices
+         # are inserted, so a malformed value cannot raise with a price in the
+         # store. The item steps after it discard the prices when they refuse.
          coerced_params = coerce_update_params(conn.params),
          updated = merge_updates(existing, coerced_params),
          updated = maybe_update_discount(updated, conn.params),
          updated = maybe_activate_subscription_after_trial(updated),
-         :ok <- apply_subscription_item_operations(id, item_operations),
+         {items, inline_prices} = insert_inline_prices(Map.get(conn.params, :items)),
+         {:ok, item_operations} <-
+           id
+           |> prepare_subscription_item_updates(existing_items, items)
+           |> discard_inline_prices_on_error(inline_prices),
+         :ok <-
+           id
+           |> apply_subscription_item_operations(item_operations)
+           |> discard_inline_prices_on_error(inline_prices),
          {:ok, updated} <- Subscriptions.update(updated) do
+      emit_inline_prices_created(inline_prices)
       items_after_update = SubscriptionItems.find_by(:subscription, id)
       billable_items_changed = billable_items_changed?(existing_items, items_after_update)
       updated = maybe_create_proration_invoice(updated, conn.params, billable_items_changed, existing_items)
@@ -461,15 +483,84 @@ defmodule PaperTiger.Resources.Subscription do
     |> Enum.reduce_while(:ok, fn {item, index}, :ok ->
       price_id = get_item_field(item, :price)
 
-      # Try to find as price first, then as plan (Stripe API accepts both)
-      case validate_price_or_plan_exists(price_id) do
-        :ok -> {:cont, :ok}
-        {:error, :not_found} -> {:halt, {:error, :price_not_found, price_id, index}}
+      cond do
+        # Checked by validate_inline_prices/1; the price does not exist yet.
+        inline_price_data(item) ->
+          {:cont, :ok}
+
+        not is_binary(price_id) ->
+          error = PaperTiger.Error.invalid_request("Missing required parameter", "items[#{index}][price]")
+          {:halt, {:error, error}}
+
+        # Try to find as price first, then as plan (Stripe API accepts both)
+        validate_price_or_plan_exists(price_id) == :ok ->
+          {:cont, :ok}
+
+        true ->
+          {:halt, {:error, :price_not_found, price_id, index}}
       end
     end)
   end
 
   defp validate_prices_exist(_), do: :ok
+
+  # `items[][price_data]` defines a price in place of referencing one. The
+  # blocks are checked up front; each is later replaced by the id of a Price
+  # created from it, so every step after that sees an ordinary `price`.
+  defp validate_inline_prices(items) when is_list(items) do
+    items
+    |> Enum.with_index()
+    |> Enum.find_value(:ok, fn {item, index} ->
+      with %{} = price_data <- inline_price_data(item),
+           {:error, _error} = invalid <- Price.validate_inline(price_data, "items[#{index}][price_data]") do
+        invalid
+      else
+        _valid_or_absent -> nil
+      end
+    end)
+  end
+
+  defp validate_inline_prices(_items), do: :ok
+
+  defp insert_inline_prices(items) when is_list(items) do
+    Enum.map_reduce(items, [], fn item, inserted ->
+      case inline_price_data(item) do
+        nil ->
+          {item, inserted}
+
+        price_data ->
+          price = Price.insert_inline(price_data)
+          {item |> Map.drop([:price_data, "price_data"]) |> Map.put(:price, price.id), [price | inserted]}
+      end
+    end)
+  end
+
+  defp insert_inline_prices(items), do: {items, []}
+
+  # A `price` on the same item takes precedence over `price_data`.
+  defp inline_price_data(item) when is_map(item) do
+    with nil <- get_item_field(item, :price),
+         %{} = price_data <- get_item_field(item, :price_data) do
+      price_data
+    else
+      _price_or_no_data -> nil
+    end
+  end
+
+  defp inline_price_data(_item), do: nil
+
+  defp emit_inline_prices_created(inline_prices) do
+    inline_prices
+    |> Enum.reverse()
+    |> Enum.each(&:telemetry.execute([:paper_tiger, :price, :created], %{}, %{object: &1}))
+  end
+
+  defp discard_inline_prices_on_error({:error, _error} = refused, inline_prices) do
+    Enum.each(inline_prices, &Price.discard_inline/1)
+    refused
+  end
+
+  defp discard_inline_prices_on_error(prepared, _inline_prices), do: prepared
 
   # Stripe accepts both price IDs and plan IDs
   defp validate_price_or_plan_exists(id) do
@@ -845,6 +936,8 @@ defmodule PaperTiger.Resources.Subscription do
       lines: %{data: lines, has_more: false, object: "list", url: "/v1/invoices/#{invoice_id}/lines"},
       livemode: false,
       metadata: %{},
+      # A draft has no number until it is finalized.
+      number: if(status != "draft", do: generate_id("inv")),
       object: "invoice",
       paid: auto_paid,
       period_end: now + 30 * 86_400,
@@ -1016,6 +1109,7 @@ defmodule PaperTiger.Resources.Subscription do
         lines: %{data: [], has_more: false, object: "list", url: "/v1/invoices/#{invoice_id}/lines"},
         livemode: false,
         metadata: %{},
+        number: generate_id("inv"),
         object: "invoice",
         paid: paid,
         payment_intent: pi_id,

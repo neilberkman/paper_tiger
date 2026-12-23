@@ -32,8 +32,10 @@ defmodule PaperTiger.Resources.Price do
   import PaperTiger.Resource
 
   alias PaperTiger.ListFilters
+  alias PaperTiger.Resources.Product
   alias PaperTiger.Store.Plans
   alias PaperTiger.Store.Prices
+  alias PaperTiger.Store.Products
 
   @doc """
   Creates a new price.
@@ -59,8 +61,9 @@ defmodule PaperTiger.Resources.Price do
   """
   @spec create(Plug.Conn.t()) :: Plug.Conn.t()
   def create(conn) do
-    with {:ok, _params} <- validate_params(conn.params, [:currency, :product]),
-         price = build_price(conn.params),
+    with {:ok, _params} <- validate_params(conn.params, [:currency]),
+         {:ok, params} <- resolve_product(conn.params),
+         price = build_price(params),
          {:ok, price} <- Prices.insert(price) do
       maybe_store_idempotency(conn, price)
       # Stripe auto-creates a Plan for recurring prices (legacy compatibility)
@@ -80,6 +83,149 @@ defmodule PaperTiger.Resources.Price do
         missing_param_response(conn, field)
     end
   end
+
+  @inline_price_fields ~w(currency metadata product recurring tax_behavior unit_amount unit_amount_decimal)a
+
+  @doc """
+  Checks a `price_data` block, as subscription items accept in place of
+  `price`. `param` is the block's parameter path, used in the error.
+  """
+  @spec validate_inline(map(), String.t()) :: :ok | {:error, PaperTiger.Error.t()}
+  def validate_inline(price_data, param) when is_map(price_data) do
+    missing =
+      Enum.find([:currency, :product, :recurring], fn field ->
+        param(price_data, field) in [nil, ""]
+      end)
+
+    if missing do
+      {:error, PaperTiger.Error.invalid_request("Missing required parameter", "#{param}[#{missing}]")}
+    else
+      with :ok <- validate_inline_product(param(price_data, :product), param),
+           :ok <- validate_inline_interval(param(param(price_data, :recurring), :interval), param),
+           {:ok, _unit_amount} <- inline_unit_amount(price_data, param) do
+        :ok
+      end
+    end
+  end
+
+  defp validate_inline_product(product_id, param) do
+    case Products.get(to_string(product_id)) do
+      {:ok, _product} ->
+        :ok
+
+      {:error, :not_found} ->
+        {:error, %{PaperTiger.Error.not_found("product", product_id) | param: "#{param}[product]"}}
+    end
+  end
+
+  defp validate_inline_interval(interval, _param) when interval in ~w(day week month year), do: :ok
+
+  defp validate_inline_interval(interval, param) when interval in [nil, ""] do
+    {:error, PaperTiger.Error.invalid_request("Missing required parameter", "#{param}[recurring][interval]")}
+  end
+
+  defp validate_inline_interval(_interval, param) do
+    error = PaperTiger.Error.invalid_request("Invalid interval: must be one of day, month, week, or year")
+    {:error, %{error | param: "#{param}[recurring][interval]"}}
+  end
+
+  @doc """
+  Inserts the Price that a `price_data` block which passed `validate_inline/2`
+  describes. Stripe creates these archived, so they are not offered for reuse.
+  The caller emits the `created` event once its own request has succeeded.
+  """
+  @spec insert_inline(map()) :: map()
+  def insert_inline(price_data) when is_map(price_data) do
+    params =
+      for field <- @inline_price_fields, value = param(price_data, field), !is_nil(value), into: %{}, do: {field, value}
+
+    {:ok, unit_amount} = inline_unit_amount(price_data, "price_data")
+
+    {:ok, price} =
+      params
+      |> Map.merge(%{active: false, unit_amount: unit_amount})
+      |> build_price()
+      |> Prices.insert()
+
+    maybe_create_plan_for_recurring_price(price)
+    price
+  end
+
+  @doc """
+  Removes a price inserted by `insert_inline/1` whose request was then refused.
+  """
+  @spec discard_inline(map()) :: :ok
+  def discard_inline(%{id: id}) do
+    :ok = Prices.delete(id)
+    :ok = Plans.delete(id)
+  end
+
+  @doc """
+  The whole minor units a price charges per unit: its `unit_amount`, or its
+  `unit_amount_decimal` rounded when that is the only one set.
+  """
+  @spec unit_amount(map()) :: integer() | nil
+  def unit_amount(price) do
+    case Map.get(price, :unit_amount) do
+      nil -> decimal_to_integer(Map.get(price, :unit_amount_decimal))
+      unit_amount -> unit_amount
+    end
+  end
+
+  # `unit_amount_decimal` is accepted in place of `unit_amount`; amounts are
+  # tracked in whole minor units, so a fractional value is rounded.
+  defp inline_unit_amount(price_data, param) do
+    case {param(price_data, :unit_amount), param(price_data, :unit_amount_decimal)} do
+      {nil, nil} ->
+        {:error, PaperTiger.Error.invalid_request("Missing required parameter", "#{param}[unit_amount]")}
+
+      {nil, decimal} ->
+        parsed_amount(decimal_to_integer(decimal), decimal, "#{param}[unit_amount_decimal]", "decimal")
+
+      {unit_amount, _decimal} ->
+        parsed_amount(strict_integer(unit_amount), unit_amount, "#{param}[unit_amount]", "integer")
+    end
+  end
+
+  defp parsed_amount(nil, given, param, kind) do
+    {:error, %{PaperTiger.Error.invalid_request("Invalid #{kind}: #{given}") | param: param}}
+  end
+
+  defp parsed_amount(amount, _given, _param, _kind), do: {:ok, amount}
+
+  defp strict_integer(value) when is_integer(value), do: value
+
+  defp strict_integer(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {integer, ""} -> integer
+      _not_an_integer -> nil
+    end
+  end
+
+  defp strict_integer(_value), do: nil
+
+  defp decimal_to_integer(value) when is_binary(value) do
+    case Float.parse(value) do
+      {float, ""} -> round(float)
+      _not_a_number -> nil
+    end
+  end
+
+  defp decimal_to_integer(value) when is_number(value), do: round(value)
+  defp decimal_to_integer(_value), do: nil
+
+  # Stripe accepts `product_data` in place of `product` and creates the product
+  # in the same request.
+  defp resolve_product(%{product: product} = params) when is_binary(product) and product != "", do: {:ok, params}
+
+  defp resolve_product(%{product_data: %{} = product_data} = params) do
+    case Product.create_from_data(product_data) do
+      {:ok, product} -> {:ok, params |> Map.delete(:product_data) |> Map.put(:product, product.id)}
+      {:error, :invalid_params, field} -> {:error, :invalid_params, "product_data[#{field}]"}
+    end
+  end
+
+  defp resolve_product(_params), do: {:error, :invalid_params, :product}
 
   @doc """
   Retrieves a price by ID.

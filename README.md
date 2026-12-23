@@ -1006,7 +1006,7 @@ Unsupported Connect surfaces are explicit: Accounts v2, Persons, external-accoun
     %{
       "price_data" => %{
         "currency" => "usd",
-        "product_data" => %{"name" => "Premium Plan"},
+        "product" => "prod_123",
         "recurring" => %{"interval" => "month"},
         "unit_amount" => 2000
       }

@@ -128,6 +128,103 @@ defmodule PaperTiger.Resources.SetupIntentLifecycleTest do
     end
   end
 
+  describe "POST /v1/setup_intents with confirm=true" do
+    test "confirms in the same request and attaches the payment method" do
+      customer_id = create_customer_id()
+
+      conn =
+        request(:post, "/v1/setup_intents", %{
+          "confirm" => true,
+          "customer" => customer_id,
+          "payment_method" => "pm_card_visa"
+        })
+
+      assert conn.status == 200
+      setup_intent = json_response(conn)
+      assert setup_intent["status"] == "succeeded"
+      assert String.starts_with?(setup_intent["latest_attempt"], "setatt_")
+
+      assert [%{"status" => "succeeded"}] = list_attempts(setup_intent["id"])["data"]
+    end
+
+    test "accepts the string form that form-encoded SDK requests send" do
+      conn = request(:post, "/v1/setup_intents", %{"confirm" => "true", "payment_method" => "pm_card_visa"})
+
+      assert conn.status == 200
+      assert json_response(conn)["status"] == "succeeded"
+    end
+
+    test "a declined card returns the error and keeps the setup intent retryable" do
+      conn =
+        request(:post, "/v1/setup_intents", %{
+          "confirm" => true,
+          "payment_method" => "pm_card_chargeDeclinedInsufficientFunds"
+        })
+
+      assert conn.status == 402
+      assert json_response(conn)["error"]["decline_code"] == "insufficient_funds"
+
+      assert [setup_intent] = json_response(request(:get, "/v1/setup_intents"))["data"]
+      assert setup_intent["status"] == "requires_payment_method"
+      assert setup_intent["last_setup_error"]["type"] == "card_error"
+    end
+
+    test "creates the payment method from payment_method_data in a JSON body" do
+      conn =
+        request(:post, "/v1/setup_intents", %{
+          "confirm" => true,
+          "payment_method_data" => %{"card" => %{"number" => "4242424242424242"}, "type" => "card"}
+        })
+
+      assert conn.status == 200
+      setup_intent = json_response(conn)
+      assert setup_intent["status"] == "succeeded"
+      assert String.starts_with?(setup_intent["payment_method"], "pm_")
+    end
+
+    test "a refusal after the confirmation token was consumed hands the token back" do
+      owner_id = create_customer_id()
+      other_id = create_customer_id()
+
+      payment_method = json_response(request(:post, "/v1/payment_methods", %{"type" => "card"}))
+      request(:post, "/v1/payment_methods/#{payment_method["id"]}/attach", %{"customer" => owner_id})
+
+      token =
+        request(:post, "/v1/test_helpers/confirmation_tokens", %{"payment_method" => payment_method["id"]})
+        |> json_response()
+
+      refused =
+        request(:post, "/v1/setup_intents", %{
+          "confirm" => true,
+          "confirmation_token" => token["id"],
+          "customer" => other_id
+        })
+
+      assert refused.status == 400
+      assert json_response(refused)["error"]["message"] =~ "already attached to a different customer"
+      assert json_response(request(:get, "/v1/setup_intents"))["data"] == []
+
+      accepted =
+        request(:post, "/v1/setup_intents", %{
+          "confirm" => true,
+          "confirmation_token" => token["id"],
+          "customer" => owner_id
+        })
+
+      assert accepted.status == 200
+      assert json_response(accepted)["status"] == "succeeded"
+    end
+
+    test "a request with no payment method is refused and creates nothing" do
+      conn = request(:post, "/v1/setup_intents", %{"confirm" => true})
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["message"] =~ "missing a payment method"
+
+      assert json_response(request(:get, "/v1/setup_intents"))["data"] == []
+    end
+  end
+
   describe "POST /v1/setup_intents/:id/verify_microdeposits" do
     test "verifies bank-account microdeposits and attaches the payment method" do
       customer_id = create_customer_id()

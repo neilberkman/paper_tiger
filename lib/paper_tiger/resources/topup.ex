@@ -37,15 +37,15 @@ defmodule PaperTiger.Resources.Topup do
 
   - amount - Amount in cents (e.g., 2000 for $20.00)
   - currency - Three-letter ISO currency code (e.g., "usd")
-  - description - Topup description
 
   ## Optional Parameters
 
+  - description - Topup description
   - metadata - Key-value metadata
   """
   @spec create(Plug.Conn.t()) :: Plug.Conn.t()
   def create(conn) do
-    with {:ok, _params} <- validate_params(conn.params, [:amount, :currency, :description]),
+    with {:ok, _params} <- validate_params(conn.params, [:amount, :currency]),
          topup = build_topup(conn.params),
          {:ok, topup} <- Topups.insert(topup) do
       maybe_store_idempotency(conn, topup)

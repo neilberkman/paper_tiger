@@ -377,6 +377,12 @@ defmodule PaperTiger.BillingEngine do
     {:ok, inv}
   end
 
+  # An invoice gets its number when it leaves draft, as `POST
+  # /v1/invoices/:id/finalize` assigns one; a retried invoice keeps its number.
+  defp put_invoice_number(invoice) do
+    Map.put_new_lazy(invoice, :number, fn -> PaperTiger.Resource.generate_id("inv") end)
+  end
+
   defp attempt_payment(_invoice, customer, _state) do
     customer_id = customer.id
 
@@ -420,6 +426,7 @@ defmodule PaperTiger.BillingEngine do
     paid_invoice =
       invoice
       |> Map.put(:status, "paid")
+      |> put_invoice_number()
       |> Map.put(:amount_paid, amount)
       |> Map.put(:amount_remaining, 0)
       |> Map.put(:paid, true)
@@ -493,6 +500,7 @@ defmodule PaperTiger.BillingEngine do
     failed_invoice =
       invoice
       |> Map.put(:status, "open")
+      |> put_invoice_number()
       |> Map.put(:attempt_count, attempt_count)
       |> Map.put(:next_payment_attempt, now + retry_delay(attempt_count))
 

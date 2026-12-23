@@ -124,6 +124,93 @@ defmodule PaperTiger.Resources.RefundListTest do
     end
   end
 
+  describe "POST /v1/refunds" do
+    test "refunds a payment intent's latest charge when given payment_intent" do
+      confirmed = create_confirmed_payment_intent(2_500)
+
+      conn = request(:post, "/v1/refunds", %{"amount" => 400, "payment_intent" => confirmed["id"]})
+
+      assert conn.status == 200
+      refund = json_response(conn)
+      assert refund["amount"] == 400
+      assert refund["charge"] == confirmed["latest_charge"]
+      assert refund["payment_intent"] == confirmed["id"]
+
+      charge = json_response(request(:get, "/v1/charges/#{confirmed["latest_charge"]}", %{}))
+      assert charge["amount_refunded"] == 400
+    end
+
+    test "refunds the full remaining amount when payment_intent is given without amount" do
+      confirmed = create_confirmed_payment_intent(1_800)
+
+      conn = request(:post, "/v1/refunds", %{"payment_intent" => confirmed["id"]})
+
+      assert conn.status == 200
+      assert json_response(conn)["amount"] == 1_800
+    end
+
+    test "requires one of charge or payment_intent" do
+      conn = request(:post, "/v1/refunds", %{"amount" => 100})
+
+      assert conn.status == 400
+
+      assert json_response(conn)["error"]["message"] ==
+               "One of the following params should be provided for this request: payment_intent or charge."
+    end
+
+    test "returns 404 for an unknown payment intent" do
+      conn = request(:post, "/v1/refunds", %{"payment_intent" => "pi_missing"})
+
+      assert conn.status == 404
+      assert json_response(conn)["error"]["code"] == "resource_missing"
+    end
+
+    test "refuses a payment intent whose charge has not been captured" do
+      pi =
+        request(:post, "/v1/payment_intents", %{
+          "amount" => 5_000,
+          "capture_method" => "manual",
+          "confirm" => true,
+          "currency" => "usd",
+          "payment_method" => "pm_card_visa"
+        })
+        |> json_response()
+
+      assert pi["status"] == "requires_capture"
+
+      conn = request(:post, "/v1/refunds", %{"payment_intent" => pi["id"]})
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["message"] =~ "does not have a successful charge to refund"
+      assert json_response(request(:get, "/v1/refunds", %{}))["data"] == []
+    end
+
+    test "refuses a payment intent that has no charge yet" do
+      pi =
+        request(:post, "/v1/payment_intents", %{"amount" => 900, "currency" => "usd"})
+        |> json_response()
+
+      conn = request(:post, "/v1/refunds", %{"payment_intent" => pi["id"]})
+
+      assert conn.status == 400
+      assert json_response(conn)["error"]["message"] =~ "does not have a successful charge to refund"
+    end
+  end
+
+  defp create_confirmed_payment_intent(amount) do
+    pi =
+      request(:post, "/v1/payment_intents", %{
+        "amount" => amount,
+        "currency" => "usd",
+        "payment_method" => "pm_card_visa"
+      })
+      |> json_response()
+
+    conn = request(:post, "/v1/payment_intents/#{pi["id"]}/confirm", %{})
+    assert conn.status == 200
+    json_response(conn)
+  end
+
   defp create_charge(amount) do
     conn =
       request(:post, "/v1/charges", %{

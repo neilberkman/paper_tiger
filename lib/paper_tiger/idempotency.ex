@@ -117,6 +117,18 @@ defmodule PaperTiger.Idempotency do
   end
 
   @doc """
+  Releases a key that `check/2` reserved, when the request it was reserved for
+  produced no response worth replaying. A key whose response has been stored
+  is left alone.
+  """
+  @spec release(String.t()) :: :ok
+  def release(idempotency_key) when is_binary(idempotency_key) do
+    key = {PaperTiger.Connect.storage_namespace(), idempotency_key}
+    :ets.match_delete(@table, {key, {:in_progress, :_}, :_})
+    :ok
+  end
+
+  @doc """
   Builds a deterministic fingerprint for idempotent request matching.
   """
   @spec request_fingerprint(Plug.Conn.t()) :: binary()

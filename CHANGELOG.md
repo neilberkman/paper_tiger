@@ -5,6 +5,53 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.2] - 2026-12-22
+
+### Changed
+
+- Refreshed the lockfile, which the Docker image is built from, to
+  `plug 1.21.0`. It fixes EEF-CVE-2026-155471, where files in `Plug.Upload`'s
+  temporary directory were readable by every local user.
+- Updated the Docker image and `.tool-versions` to Erlang/OTP 29.2.1, and the
+  CI matrix to OTP 28.5.0.11 and 29.2.1.
+
+### Fixed
+
+- `POST /v1/payment_intents` and `POST /v1/setup_intents` now honor
+  `confirm=true` and confirm in the same request, as the `/confirm` endpoints
+  do. They previously ignored it and returned `requires_confirmation`. A
+  refused confirmation creates no intent; a declined card on a SetupIntent
+  leaves it in `requires_payment_method`, as the confirm endpoint does.
+- `POST /v1/refunds` accepts `payment_intent` in place of `charge` and refunds
+  the PaymentIntent's latest charge. It previously returned 400 "Missing
+  required parameter: charge". A PaymentIntent whose charge has not been
+  captured has nothing to refund and returns 400.
+- `POST /v1/subscriptions` and `POST /v1/subscriptions/:id` accept
+  `items[][price_data]` and create an archived Price for it. They previously
+  returned 500. The block is refused when its product does not exist, its
+  `recurring[interval]` is not one Stripe offers, or its amount is not a
+  number, and a refused request leaves no Price behind. On create, an item
+  with neither `price` nor `price_data` now returns 400 in place of 500. The
+  inline-price subscription examples in the README and the getting-started
+  Livebook now pass `price_data[product]`; they passed `product_data`, which
+  Stripe does not accept on subscription items.
+- `POST /v1/prices` accepts `product_data` in place of `product` and creates
+  the product in the same request.
+- `POST /v1/invoiceitems` accepts `pricing[price]`, or the older top-level
+  `price`, in place of `amount` and `currency`.
+- `payment_method_data` on SetupIntent create and confirm is read from JSON
+  bodies as well as form-encoded ones. A JSON body previously returned 400
+  "missing a payment method".
+- `POST /v1/coupons` no longer requires `id` (an 8-character id is generated)
+  or `duration` (it defaults to `once`).
+- `POST /v1/topups` no longer requires `description`.
+- `POST /v1/credit_notes` no longer returns 500 for an invoice created by a
+  subscription or by the billing engine. Those invoices now carry a `number`
+  once they leave draft.
+- A request that ended in an error no longer leaves its `Idempotency-Key`
+  reserved. A retry under the same key previously returned 409 "currently
+  being processed" until the key expired 24 hours later; it now runs again.
+
 ## [1.6.1] - 2026-12-19
 
 ### Changed

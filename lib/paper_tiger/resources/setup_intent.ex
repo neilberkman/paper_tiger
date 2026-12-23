@@ -54,19 +54,26 @@ defmodule PaperTiger.Resources.SetupIntent do
 
   - customer - Customer ID for this setup intent
   - payment_method - Payment method ID (can be updated later)
+  - confirm - When true, confirms in the same request, as
+    `POST /v1/setup_intents/:id/confirm` would
   - usage - How the payment method will be used ("off_session" or "on_session")
   - metadata - Key-value metadata
   """
   @spec create(Plug.Conn.t()) :: Plug.Conn.t()
   def create(conn) do
-    setup_intent = build_setup_intent(conn.params)
+    {:ok, setup_intent} = conn.params |> build_setup_intent() |> SetupIntents.insert()
 
-    {:ok, setup_intent} = SetupIntents.insert(setup_intent)
-    maybe_store_idempotency(conn, setup_intent)
+    case confirm_on_create(setup_intent, conn.params) do
+      {:ok, setup_intent} ->
+        maybe_store_idempotency(conn, setup_intent)
 
-    setup_intent
-    |> maybe_expand(conn.params)
-    |> then(&json_response(conn, 200, &1))
+        setup_intent
+        |> maybe_expand(conn.params)
+        |> then(&json_response(conn, 200, &1))
+
+      error ->
+        confirmation_error_response(conn, error)
+    end
   end
 
   @doc """
@@ -121,57 +128,105 @@ defmodule PaperTiger.Resources.SetupIntent do
       {:error, :not_found} ->
         error_response(conn, PaperTiger.Error.not_found("setup_intent", id))
 
-      {:error, :return_url_required} ->
-        error_response(
-          conn,
-          PaperTiger.Error.invalid_request(
-            PaperTiger.ReturnUrlHelper.error_message("SetupIntent"),
-            "return_url"
-          )
-        )
-
-      {:error, :not_confirmable, status} ->
-        error_response(
-          conn,
-          PaperTiger.Error.invalid_request(
-            "This SetupIntent's status (#{status}) does not allow confirmation.",
-            "status"
-          )
-        )
-
-      {:error, :missing_payment_method} ->
-        error_response(
-          conn,
-          PaperTiger.Error.invalid_request(
-            "You cannot confirm this SetupIntent because it's missing a payment method.",
-            "payment_method"
-          )
-        )
-
-      {:error, :payment_method_not_found, payment_method_id} ->
-        error_response(conn, PaperTiger.Error.not_found("payment_method", payment_method_id))
-
-      {:error, :confirmation_token_not_found, confirmation_token_id} ->
-        error_response(conn, PaperTiger.Error.not_found("confirmation_token", confirmation_token_id))
-
-      {:error, :confirmation_token_used} ->
-        error_response(
-          conn,
-          PaperTiger.Error.invalid_request("This ConfirmationToken has already been used", "confirmation_token")
-        )
-
-      {:error, :payment_method_attached_elsewhere} ->
-        error_response(
-          conn,
-          PaperTiger.Error.invalid_request(
-            "This PaymentMethod is already attached to a different customer.",
-            "payment_method"
-          )
-        )
-
-      {:error, :setup_failed, error} ->
-        error_response(conn, error)
+      error ->
+        confirmation_error_response(conn, error)
     end
+  end
+
+  # `confirm=true` at creation confirms in the same request. A declined card
+  # leaves the SetupIntent in requires_payment_method with its failed attempt,
+  # as the confirm endpoint does. Any other refusal removes it, since Stripe
+  # creates nothing when it rejects the request itself.
+  defp confirm_on_create(setup_intent, params) do
+    if to_boolean(Map.get(params, :confirm)) do
+      result =
+        with :ok <- PaperTiger.ReturnUrlHelper.validate(setup_intent, params),
+             {:ok, payment_method} <- resolve_payment_method(setup_intent, params) do
+          confirm_with_payment_method(setup_intent, payment_method, params)
+        end
+
+      case result do
+        {:ok, confirmed} ->
+          {:ok, confirmed}
+
+        {:error, :setup_failed, _error} = declined ->
+          declined
+
+        error ->
+          release_confirmation_token(params, setup_intent)
+          :ok = SetupIntents.delete(setup_intent.id)
+          error
+      end
+    else
+      {:ok, setup_intent}
+    end
+  end
+
+  # A token is consumed before the checks that can still refuse the
+  # confirmation, so it is handed back when they do.
+  defp release_confirmation_token(%{confirmation_token: token_id}, setup_intent) when is_binary(token_id) do
+    ConfirmationToken.release(token_id, :setup_intent, setup_intent.id)
+  end
+
+  defp release_confirmation_token(_params, _setup_intent), do: :ok
+
+  defp confirmation_error_response(conn, {:error, :return_url_required}) do
+    error_response(
+      conn,
+      PaperTiger.Error.invalid_request(
+        PaperTiger.ReturnUrlHelper.error_message("SetupIntent"),
+        "return_url"
+      )
+    )
+  end
+
+  defp confirmation_error_response(conn, {:error, :not_confirmable, status}) do
+    error_response(
+      conn,
+      PaperTiger.Error.invalid_request(
+        "This SetupIntent's status (#{status}) does not allow confirmation.",
+        "status"
+      )
+    )
+  end
+
+  defp confirmation_error_response(conn, {:error, :missing_payment_method}) do
+    error_response(
+      conn,
+      PaperTiger.Error.invalid_request(
+        "You cannot confirm this SetupIntent because it's missing a payment method.",
+        "payment_method"
+      )
+    )
+  end
+
+  defp confirmation_error_response(conn, {:error, :payment_method_not_found, payment_method_id}) do
+    error_response(conn, PaperTiger.Error.not_found("payment_method", payment_method_id))
+  end
+
+  defp confirmation_error_response(conn, {:error, :confirmation_token_not_found, confirmation_token_id}) do
+    error_response(conn, PaperTiger.Error.not_found("confirmation_token", confirmation_token_id))
+  end
+
+  defp confirmation_error_response(conn, {:error, :confirmation_token_used}) do
+    error_response(
+      conn,
+      PaperTiger.Error.invalid_request("This ConfirmationToken has already been used", "confirmation_token")
+    )
+  end
+
+  defp confirmation_error_response(conn, {:error, :payment_method_attached_elsewhere}) do
+    error_response(
+      conn,
+      PaperTiger.Error.invalid_request(
+        "This PaymentMethod is already attached to a different customer.",
+        "payment_method"
+      )
+    )
+  end
+
+  defp confirmation_error_response(conn, {:error, :setup_failed, error}) do
+    error_response(conn, error)
   end
 
   @doc """
@@ -373,21 +428,22 @@ defmodule PaperTiger.Resources.SetupIntent do
     end
   end
 
+  # `param/3` because a JSON body leaves this nested map string-keyed.
   defp create_payment_method_from_data(payment_method_data) do
-    type = Map.get(payment_method_data, :type)
+    type = param(payment_method_data, :type)
 
     if is_binary(type) do
       payment_method = %{
-        billing_details: Map.get(payment_method_data, :billing_details),
-        card: Map.get(payment_method_data, :card),
+        billing_details: param(payment_method_data, :billing_details),
+        card: param(payment_method_data, :card),
         created: PaperTiger.now(),
         customer: nil,
         id: generate_id("pm"),
         livemode: false,
-        metadata: Map.get(payment_method_data, :metadata, %{}),
+        metadata: param(payment_method_data, :metadata, %{}),
         object: "payment_method",
         type: type,
-        us_bank_account: Map.get(payment_method_data, :us_bank_account)
+        us_bank_account: param(payment_method_data, :us_bank_account)
       }
 
       PaymentMethods.insert(payment_method)
