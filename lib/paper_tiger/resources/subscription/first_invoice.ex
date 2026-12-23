@@ -186,7 +186,9 @@ defmodule PaperTiger.Resources.Subscription.FirstInvoice do
   defp outcome(%{collection_method: "send_invoice"}, _total, _credential, _explicit_status, _trial?), do: :sent
 
   defp outcome(_subscription, _total, _credential, explicit_status, _trial?)
-       when explicit_status in @payment_owed_statuses, do: :awaiting_payment
+       when explicit_status in @payment_owed_statuses do
+    :awaiting_payment
+  end
 
   defp outcome(_subscription, _total, credential, explicit_status, _trial?) do
     case {declining_payment_method(credential), credential, explicit_status} do

@@ -19,6 +19,9 @@ jobs:
     name: Quality Checks
     runs-on: ubuntu-latest
     strategy:
+      # One version failing says nothing about the others, and the formatter
+      # in particular differs between Elixir versions.
+      fail-fast: false
       matrix:
         include:
           - otp: '27.3.4.21'
